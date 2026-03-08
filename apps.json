@@ -1,0 +1,122 @@
+[
+  {
+    "name": "7-Zip",
+    "chocoId": "7zip",
+    "vendor": "Igor Pavlov",
+    "evergreenApp": "7zip",
+    "evergreenFilter": { "Architecture": "x64" },
+    "neverGreenApp": null,
+    "installType": "MSI",
+    "silentArgs": "/qn /norestart",
+    "uninstallArgs": "/qn /norestart",
+    "description": "A free file archiver with a high compression ratio."
+  },
+  {
+    "name": "GoogleChrome",
+    "chocoId": "googlechrome",
+    "vendor": "Google LLC",
+    "evergreenApp": "GoogleChrome",
+    "evergreenFilter": { "Architecture": "x64", "Channel": "stable" },
+    "neverGreenApp": null,
+    "installType": "MSI",
+    "silentArgs": "/qn /norestart ALLUSERS=1",
+    "uninstallArgs": "/qn /norestart",
+    "description": "Google Chrome browser."
+  },
+  {
+    "name": "MozillaFirefox",
+    "chocoId": "firefox",
+    "vendor": "Mozilla",
+    "evergreenApp": "MozillaFirefox",
+    "evergreenFilter": { "Architecture": "x64", "Language": "en-US", "Channel": "LATEST_FIREFOX_VERSION" },
+    "neverGreenApp": null,
+    "installType": "MSI",
+    "silentArgs": "/qn /norestart",
+    "uninstallArgs": "/qn /norestart",
+    "description": "Mozilla Firefox web browser."
+  },
+  {
+    "name": "VLC",
+    "chocoId": "vlc",
+    "vendor": "VideoLAN",
+    "evergreenApp": "VideoLanVlcPlayer",
+    "evergreenFilter": { "Architecture": "x64", "Type": "MSI" },
+    "neverGreenApp": null,
+    "installType": "MSI",
+    "silentArgs": "/qn /norestart",
+    "uninstallArgs": "/qn /norestart",
+    "description": "VLC media player."
+  },
+  {
+    "name": "NotepadPlusPlus",
+    "chocoId": "notepadplusplus",
+    "vendor": "Don Ho",
+    "evergreenApp": "NotepadPlusPlus",
+    "evergreenFilter": { "Architecture": "x64" },
+    "neverGreenApp": null,
+    "installType": "EXE",
+    "silentArgs": "/S",
+    "uninstallArgs": "/S",
+    "description": "Notepad++ text editor."
+  },
+  {
+    "name": "VSCode",
+    "chocoId": "vscode",
+    "vendor": "Microsoft Corporation",
+    "evergreenApp": "MicrosoftVisualStudioCode",
+    "evergreenFilter": { "Architecture": "x64", "Channel": "stable", "Platform": "win32-x64" },
+    "neverGreenApp": null,
+    "installType": "EXE",
+    "silentArgs": "/VERYSILENT /NORESTART /MERGETASKS=!runcode,addcontextmenufiles,addcontextmenufolders,associatewithfiles,addtopath",
+    "uninstallArgs": "/VERYSILENT /NORESTART",
+    "description": "Microsoft Visual Studio Code editor."
+  },
+  {
+    "name": "AdobeAcrobatReaderDC",
+    "chocoId": "adobereader",
+    "vendor": "Adobe Inc.",
+    "evergreenApp": "AdobeAcrobatReaderDC",
+    "evergreenFilter": { "Language": "English", "Architecture": "x86" },
+    "neverGreenApp": "AdobeAcrobatReaderDC",
+    "installType": "EXE",
+    "silentArgs": "/sPB /rs /rps /msi EULA_ACCEPT=YES",
+    "uninstallArgs": "/qn /norestart",
+    "description": "Adobe Acrobat Reader DC PDF viewer."
+  },
+  {
+    "name": "MicrosoftTeams",
+    "chocoId": "microsoft-teams",
+    "vendor": "Microsoft Corporation",
+    "evergreenApp": "MicrosoftTeams",
+    "evergreenFilter": { "Architecture": "x64", "Ring": "General", "Type": "MSI" },
+    "neverGreenApp": null,
+    "installType": "MSI",
+    "silentArgs": "/qn /norestart ALLUSERS=1",
+    "uninstallArgs": "/qn /norestart",
+    "description": "Microsoft Teams collaboration app."
+  },
+  {
+    "name": "Zoom",
+    "chocoId": "zoom",
+    "vendor": "Zoom Video Communications Inc.",
+    "evergreenApp": "Zoom",
+    "evergreenFilter": { "Architecture": "x64" },
+    "neverGreenApp": "Zoom",
+    "installType": "MSI",
+    "silentArgs": "/qn /norestart ZoomAutoUpdate=true",
+    "uninstallArgs": "/qn /norestart",
+    "description": "Zoom video conferencing client."
+  },
+  {
+    "name": "PuttyNG",
+    "chocoId": "putty",
+    "vendor": "Simon Tatham",
+    "evergreenApp": "PuTTY",
+    "evergreenFilter": { "Architecture": "x64", "Type": "MSI" },
+    "neverGreenApp": null,
+    "installType": "MSI",
+    "silentArgs": "/qn /norestart",
+    "uninstallArgs": "/qn /norestart",
+    "description": "PuTTY SSH and telnet client."
+  }
+]

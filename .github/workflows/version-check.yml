@@ -1,0 +1,76 @@
+name: 🔍 Nightly Version Check
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'Specific app to check (leave blank for all)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Dry run (no commits or PRs)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  version-check:
+    name: Detect & Package New Versions
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🔧 Setup PowerShell Modules
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          $modules = @('Evergreen', 'NeverGreen', 'PSAppDeployToolkit')
+          foreach ($module in $modules) {
+            if (-not (Get-Module -ListAvailable -Name $module)) {
+              Write-Host "Installing module: $module"
+              Install-Module -Name $module -Scope CurrentUser -Force -AllowClobber
+            } else {
+              Write-Host "Module already installed: $module"
+            }
+          }
+
+      - name: 🔑 Authenticate GitHub CLI
+        shell: pwsh
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | gh auth login --with-token
+          gh auth status
+
+      - name: 🔍 Run Version Check
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $params = @{}
+          if ('${{ inputs.app_name }}') { $params['AppName'] = '${{ inputs.app_name }}' }
+          if ('${{ inputs.dry_run }}' -eq 'true') { $params['DryRun'] = $true }
+          & .\Scripts\Invoke-VersionCheck.ps1 @params
+
+      - name: 📊 Upload Version Check Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: version-check-log-${{ github.run_number }}
+          path: |
+            *.log
+            logs/
+          if-no-files-found: ignore
+          retention-days: 30

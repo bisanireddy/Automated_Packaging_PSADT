@@ -1,0 +1,12 @@
+{
+  "_comment": "Per-app config override. Values here override apps.json defaults for this app.",
+  "silentArgs": "/qn /norestart ALLUSERS=1",
+  "uninstallArgs": "/qn /norestart",
+  "evergreenFilter": {
+    "Architecture": "x64",
+    "Channel": "stable"
+  },
+  "preInstallScript": "",
+  "postInstallScript": "",
+  "closeProcesses": ["chrome", "chromedriver"]
+}

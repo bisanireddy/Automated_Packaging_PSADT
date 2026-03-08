@@ -1,0 +1,13 @@
+{
+  "orgName": "Your Organization",
+  "orgShortName": "YourOrg",
+  "appDeployerName": "IT Packaging Team",
+  "supportEmail": "it-support@yourorg.com",
+  "helpdeskUrl": "https://helpdesk.yourorg.com",
+  "helpdeskPhone": "+1-800-000-0000",
+  "logoPath": "Branding\\logo.png",
+  "bannerTitle": "IT Software Deployment",
+  "primaryColor": "#0078D4",
+  "accentColor": "#005BA1",
+  "footerText": "Managed by Your Organization IT Team | For support: it-support@yourorg.com"
+}

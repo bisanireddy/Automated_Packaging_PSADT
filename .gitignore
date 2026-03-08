@@ -1,0 +1,34 @@
+# Build output
+dist/
+*.nupkg
+
+# Downloaded installers (not stored in git — downloaded at runtime)
+Apps/**/Files/*.msi
+Apps/**/Files/*.exe
+Apps/**/Files/*.msix
+Apps/**/Files/*.msp
+
+# PSADT toolkit binaries (installed via module, not committed)
+Apps/**/AppDeployToolkit/AppDeployToolkitBanner.png
+
+# Temp and logs
+*.log
+logs/
+temp/
+*.tmp
+
+# PowerShell module cache
+.PSModuleCache/
+
+# VS Code
+.vscode/
+
+# JetBrains IDE
+.idea/
+
+# Windows thumbnails
+Thumbs.db
+desktop.ini
+
+# OS files
+.DS_Store
