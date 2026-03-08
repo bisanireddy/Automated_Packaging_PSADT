@@ -1,0 +1,294 @@
+name: 🏗️ Enterprise Build — PSADT Package to Network Share
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Apps/**'
+      - 'apps.json'
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'App name to build (must match Apps/ folder)'
+        required: true
+      app_version:
+        description: 'Version folder to build'
+        required: true
+      force_rebuild:
+        description: 'Force rebuild even if version already on share'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write   # Required for OIDC / Entra ID federated auth to Azure
+
+env:
+  PSADT_NETWORK_SHARE: ${{ vars.PSADT_NETWORK_SHARE }}   # \\fileserver\PSADTPackages
+
+jobs:
+  detect-changes:
+    name: 🔎 Detect Changed Packages
+    runs-on: windows-latest
+    outputs:
+      packages: ${{ steps.detect.outputs.packages }}
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: 🔎 Detect changed App packages
+        id: detect
+        shell: pwsh
+        run: |
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $packages = @([PSCustomObject]@{
+              AppName = '${{ inputs.app_name }}'
+              Version = '${{ inputs.app_version }}'
+              Path    = "Apps\${{ inputs.app_name }}\${{ inputs.app_version }}"
+            })
+          } else {
+            $changedFiles = git diff --name-only HEAD~1 HEAD
+            $packages = $changedFiles |
+              Where-Object { $_ -match '^Apps/([^/]+)/([^/]+)/' } |
+              ForEach-Object {
+                [PSCustomObject]@{
+                  AppName = $matches[1]
+                  Version = $matches[2]
+                  Path    = "Apps\$($matches[1])\$($matches[2])"
+                }
+              } | Sort-Object Path -Unique
+          }
+
+          $json = ($packages | ConvertTo-Json -Compress)
+          Write-Host "Packages to build: $json"
+          echo "packages=$json" >> $env:GITHUB_OUTPUT
+
+  build-and-deploy:
+    name: 🏗️ Build & Deploy — ${{ matrix.pkg.AppName }} v${{ matrix.pkg.Version }}
+    needs: detect-changes
+    if: needs.detect-changes.outputs.packages != '[]' && needs.detect-changes.outputs.packages != ''
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: production   # Requires approval in GitHub Environments (optional gate)
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJson(needs.detect-changes.outputs.packages) }}
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 🔧 Install Required PowerShell Modules
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          $modules = @('PSAppDeployToolkit', 'Az.Storage', 'Pester')
+          foreach ($m in $modules) {
+            if (-not (Get-Module -ListAvailable -Name $m)) {
+              Install-Module -Name $m -Scope CurrentUser -Force -AllowClobber
+            }
+          }
+
+      # ── Azure Auth (OIDC / Federated Identity — no stored secrets needed) ──────
+      - name: 🔑 Login to Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # ── Run Pester tests before doing anything production-impacting ────────────
+      - name: 🧪 Run Pester Test Suite
+        shell: pwsh
+        run: |
+          Install-Module Pester -MinimumVersion 5.0 -Force -SkipPublisherCheck
+          if (Test-Path .\Tests) {
+            $result = Invoke-Pester -Path .\Tests -PassThru -Output Detailed
+            if ($result.FailedCount -gt 0) {
+              throw "❌ $($result.FailedCount) test(s) failed. Blocking deployment."
+            }
+            Write-Host "✅ All $($result.PassedCount) tests passed."
+          }
+
+      # ── Download installer from Azure Blob Storage ─────────────────────────────
+      - name: ☁️ Download Installer from Azure Blob Storage
+        id: download
+        shell: pwsh
+        env:
+          AZURE_STORAGE_ACCOUNT: ${{ secrets.AZURE_STORAGE_ACCOUNT }}
+        run: |
+          $appName  = '${{ matrix.pkg.AppName }}'
+          $version  = '${{ matrix.pkg.Version }}'
+          $pkgPath  = '.\${{ matrix.pkg.Path }}'
+
+          # Check if installer already exists in Files/ (pre-committed)
+          $existingFiles = Get-ChildItem -Path "$pkgPath\Files" -Include '*.msi','*.exe','*.msix' -Recurse -ErrorAction SilentlyContinue
+          if ($existingFiles) {
+            Write-Host "  [Skip] Installer already in Files/ — skipping blob download."
+            $installerPath = $existingFiles[0].FullName
+          } else {
+            Write-Host "  [Blob] Downloading from Azure Blob Storage..."
+            $installerPath = .\Scripts\Get-AzureBlobInstaller.ps1 `
+              -AppName $appName `
+              -Version $version
+          }
+
+          Write-Host "Installer: $installerPath"
+          echo "INSTALLER_PATH=$installerPath" >> $env:GITHUB_ENV
+          echo "PKG_PATH=$pkgPath" >> $env:GITHUB_ENV
+
+      # ── Generate full PSADT package (with branding + rendered template) ────────
+      - name: 🔨 Build Full PSADT Package
+        id: build
+        shell: pwsh
+        run: |
+          $pkgPath = $env:PKG_PATH
+
+          # Load app info from existing manifest or rebuild from catalog
+          $manifestFile = Join-Path $pkgPath 'package-manifest.json'
+          if (Test-Path $manifestFile) {
+            $manifest = Get-Content $manifestFile | ConvertFrom-Json
+            $appInfo = [PSCustomObject]@{
+              AppName       = $manifest.AppName
+              ChocoId       = $manifest.ChocoId
+              Vendor        = $manifest.Vendor
+              Version       = $manifest.Version
+              URI           = 'FILE'
+              SHA256        = $manifest.SHA256
+              ProductCode   = $manifest.ProductCode
+              InstallType   = $manifest.InstallType
+              SilentArgs    = $manifest.SilentArgs
+              UninstallArgs = $manifest.UninstallArgs
+              Description   = $manifest.Description
+              Source        = $manifest.Source ?? 'AzureBlob'
+            }
+          } else {
+            # Resolve fresh from Evergreen/NeverGreen/GitHub
+            Import-Module .\Scripts\au_extensions.psm1 -Force
+            $appInfo = (.\Scripts\Get-AppVersions.ps1 -AppName '${{ matrix.pkg.AppName }}')[0]
+          }
+
+          # Regenerate PSADT package with Force to pick up installer in Files/
+          $generatedPath = .\Scripts\New-PSADTPackage.ps1 -AppInfo $appInfo -Force
+          Write-Host "Package generated: $generatedPath"
+          echo "GENERATED_PKG=$generatedPath" >> $env:GITHUB_ENV
+
+      # ── Validate rendered script ────────────────────────────────────────────────
+      - name: 🔍 Validate Rendered Package
+        shell: pwsh
+        run: |
+          $deployScript = Join-Path $env:GENERATED_PKG 'Deploy-Application.ps1'
+          $content = Get-Content $deployScript -Raw
+          $unresolved = [regex]::Matches($content, '\{\{[A-Z_]+\}\}')
+          if ($unresolved.Count -gt 0) {
+            throw "Unresolved tokens in Deploy-Application.ps1: $($unresolved.Value -join ', ')"
+          }
+          Write-Host "✅ Package validation passed."
+
+      # ── Map and connect to network share ───────────────────────────────────────
+      - name: 🌐 Connect to Network Share
+        shell: pwsh
+        env:
+          SHARE_USER:     ${{ secrets.NETWORK_SHARE_USERNAME }}
+          SHARE_PASSWORD: ${{ secrets.NETWORK_SHARE_PASSWORD }}
+        run: |
+          $share = $env:PSADT_NETWORK_SHARE
+          if (-not (Test-Path $share)) {
+            if ($env:SHARE_USER -and $env:SHARE_PASSWORD) {
+              $cred = New-Object System.Management.Automation.PSCredential(
+                $env:SHARE_USER,
+                (ConvertTo-SecureString $env:SHARE_PASSWORD -AsPlainText -Force)
+              )
+              New-PSDrive -Name 'PSADTShare' -PSProvider FileSystem -Root $share -Credential $cred -Persist
+            } else {
+              throw "Cannot reach network share $share and no credentials provided."
+            }
+          }
+          Write-Host "✅ Network share accessible: $share"
+
+      # ── Deploy to network share ─────────────────────────────────────────────────
+      - name: 📤 Deploy Package to Network Share
+        id: deploy
+        shell: pwsh
+        run: |
+          $sharePath = .\Scripts\Publish-ToNetworkShare.ps1 `
+            -PackagePath $env:GENERATED_PKG `
+            -NetworkShareRoot $env:PSADT_NETWORK_SHARE `
+            $(if ('${{ inputs.force_rebuild }}' -eq 'true') { '-Force' })
+
+          Write-Host "Deployed to: $sharePath"
+          # Write to step output (safe for use in subsequent YAML fields)
+          echo "share_path=$sharePath" >> $env:GITHUB_OUTPUT
+          # Also set env for use in same-step PowerShell scripts
+          echo "SHARE_PATH=$sharePath" >> $env:GITHUB_ENV
+
+      # ── Print MEMCM/Intune configuration guidance ────────────────────────────
+      - name: 📋 Print MEMCM & Intune Configuration Info
+        shell: pwsh
+        run: |
+          $deployInfo = Get-Content (Join-Path $env:SHARE_PATH 'deployment-info.json') | ConvertFrom-Json
+          Write-Host "`n╔══════════════════════════════════════════════════════════╗"
+          Write-Host "║   DEPLOYMENT COMPLETE — MEMCM / INTUNE CONFIGURATION     ║"
+          Write-Host "╚══════════════════════════════════════════════════════════╝`n"
+          Write-Host "  App Name         : $($deployInfo.AppName)"
+          Write-Host "  Version          : $($deployInfo.Version)"
+          Write-Host "  Network Share    : $($deployInfo.NetworkSharePath)"
+          Write-Host "  Product Code     : $($deployInfo.ProductCode)"
+          Write-Host ""
+          Write-Host "  ──── MEMCM / ConfigMgr ────────────────────────────────"
+          Write-Host "  Content Source   : $($deployInfo.MEMCM.ContentSourcePath)"
+          Write-Host "  Install Program  : $($deployInfo.MEMCM.InstallProgram)"
+          Write-Host "  Uninstall Program: $($deployInfo.MEMCM.UninstallProgram)"
+          Write-Host "  Detection Method : $($deployInfo.MEMCM.DetectionMethod)"
+          Write-Host ""
+          Write-Host "  ──── Microsoft Intune (Win32 App) ─────────────────────"
+          Write-Host "  Source Folder    : $($deployInfo.Intune.IntuneWinSource)"
+          Write-Host "  Install Command  : $($deployInfo.Intune.InstallCommand)"
+          Write-Host "  Uninstall Command: $($deployInfo.Intune.UninstallCommand)"
+          Write-Host "  Detection Rule   : $($deployInfo.Intune.DetectionRule)"
+          Write-Host ""
+
+      # ── Upload deployment info as artifact ───────────────────────────────────
+      - name: 📤 Upload Deployment Info Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-info-${{ matrix.pkg.AppName }}-${{ matrix.pkg.Version }}
+          path: |
+            ${{ steps.deploy.outputs.share_path }}/deployment-info.json
+            ${{ steps.deploy.outputs.share_path }}/package-manifest.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+      # ── Create GitHub Release linked to the network share ───────────────────
+      - name: 🏷️ Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ matrix.pkg.AppName }}-v${{ matrix.pkg.Version }}
+          name: "${{ matrix.pkg.AppName }} v${{ matrix.pkg.Version }}"
+          body: |
+            ## 📦 ${{ matrix.pkg.AppName }} v${{ matrix.pkg.Version }}
+
+            Enterprise PSADT package built and deployed via CI/CD pipeline.
+
+            ### 🌐 Network Share Path
+            ```
+            ${{ steps.deploy.outputs.share_path }}
+            ```
+
+            ### ⚙️ MEMCM / ConfigMgr
+            - **Content Source**: `${{ steps.deploy.outputs.share_path }}`
+            - **Install**: `powershell.exe -ExecutionPolicy Bypass -File "Deploy-Application.ps1" -DeploymentType Install -DeployMode Silent`
+            - **Uninstall**: `powershell.exe -ExecutionPolicy Bypass -File "Deploy-Application.ps1" -DeploymentType Uninstall -DeployMode Silent`
+
+            ### 📱 Intune (Win32 App)
+            1. Wrap with `IntuneWinAppUtil.exe -c "${{ steps.deploy.outputs.share_path }}" -s "Deploy-Application.ps1" -o ./output`
+            2. Upload `.intunewin` to Intune
+            3. Set install/uninstall commands as above
+
+            **Build**: #${{ github.run_number }} | **Triggered by**: ${{ github.actor }}
+          draft: false
