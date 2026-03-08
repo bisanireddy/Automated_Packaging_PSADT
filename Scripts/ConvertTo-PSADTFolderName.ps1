@@ -201,15 +201,68 @@ function Get-PSADTPackagePath {
 function Get-PSADTAppId {
     <#
     .SYNOPSIS
-        Generates a stable, unique APPID string for use in PSADT registry keys
-        and branding. Format: <vendorfolder>-<appfolder>
+        Generates a fully-structured APPID string usable as a unique identifier
+        in PSADT, MEMCM application names, Intune app names, and registry keys.
+
+    .DESCRIPTION
+        Format:
+          <vendor>_<app>_<version>_<lang>_<source>_<revision>[_licensed][_clinical]
+
+        Segments (all lowercase, underscore-delimited):
+          vendor   = sanitized vendor folder name     e.g. 'microsoft'
+          app      = sanitized app folder name        e.g. 'visualstudiocode'
+          version  = numeric-only version (max 4 seg) e.g. '1.88.1'
+          lang     = ISO 639-1 two-letter code        e.g. 'en'
+          source   = 'auto'   — auto-detected by Evergreen / NeverGreen / GitHub / Choco
+                   = 'manual' — installer manually uploaded to Azure Blob
+          revision = 'r1' (first packaging), 'r2', 'r3', ... (re-package same version)
+
+        Optional flags appended when enabled:
+          _licensed  — app requires a license / license key
+          _clinical  — app used in a clinical / healthcare environment
+
+        Examples:
+          google_chrome_124.0.6367.82_en_auto_r1
+          microsoft_vscode_1.88.1_en_auto_r1
+          microsoft_vscode_1.88.1_en_auto_r2              ← re-packaged same version
+          adobe_acrobatreader_24.3.0_en_auto_r1_licensed
+          epic_epicemr_2024.1.0_en_manual_r1_licensed_clinical
+          siemens_syngo_2024.1.0_en_manual_r1_clinical
+
+    .PARAMETER Vendor     Publisher/vendor name — will be sanitized
+    .PARAMETER AppName    Application name — will be sanitized
+    .PARAMETER Version    Version string — converted to numeric folder format
+    .PARAMETER Language   ISO 639-1 two-letter code. Default: 'en'
+    .PARAMETER Source     'auto' = pipeline-detected; 'manual' = manually uploaded
+    .PARAMETER Revision   Packaging revision: 'r1', 'r2', 'r3', ...
+    .PARAMETER IsLicensed Appends '_licensed' when $true (optional)
+    .PARAMETER IsClinical Appends '_clinical' when $true (optional)
+
+    .OUTPUTS String — e.g. 'adobe_acrobatreader_24.3.0_en_auto_r1_licensed'
     #>
     [CmdletBinding()]
     param (
-        [Parameter(Mandatory=$true)] [string]$Vendor,
-        [Parameter(Mandatory=$true)] [string]$AppName
+        [Parameter(Mandatory=$true)]  [string]$Vendor,
+        [Parameter(Mandatory=$true)]  [string]$AppName,
+        [Parameter(Mandatory=$true)]  [string]$Version,
+        [Parameter(Mandatory=$false)] [string]$Language   = 'en',
+        [Parameter(Mandatory=$false)]
+        [ValidateSet('auto','manual')] [string]$Source    = 'auto',
+        [Parameter(Mandatory=$false)] [string]$Revision   = 'r1',
+        [Parameter(Mandatory=$false)] [bool]  $IsLicensed = $false,
+        [Parameter(Mandatory=$false)] [bool]  $IsClinical = $false
     )
-    $v = ConvertTo-VendorFolder -Name $Vendor
-    $a = ConvertTo-AppFolder    -Name $AppName
-    return "$v-$a"
+
+    $v    = ConvertTo-VendorFolder  -Name $Vendor
+    $a    = ConvertTo-AppFolder     -Name $AppName
+    $ver  = ConvertTo-VersionFolder -Version $Version
+    $lang = ($Language.ToLower() -replace '[^a-z]','')
+    if ($lang.Length -gt 2) { $lang = $lang.Substring(0,2) }
+    if (-not $lang)          { $lang = 'en' }
+
+    $id = "${v}_${a}_${ver}_${lang}_${Source}_${Revision}"
+    if ($IsLicensed) { $id += '_licensed' }
+    if ($IsClinical) { $id += '_clinical' }
+
+    return $id
 }

@@ -1,363 +1,351 @@
 # 🗺️ Automated PSADT Packaging Pipeline — Flow Diagram
 
-> Visual reference for the end-to-end pipeline lifecycle.
-> Read top-to-bottom: version detection → PR branch → human review → main branch → deploy.
+> Visual reference for the complete lifecycle: from version detection to MEMCM/Intune deployment.
 
 ---
 
 ## 1️⃣ High-Level Overview
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                       AUTOMATED PSADT PACKAGING PIPELINE                    │
-│━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━│
-│                                                                              │
-│  VERSION SOURCES          PR BRANCH              MAIN BRANCH                │
-│  ─────────────────        ─────────────────────  ──────────────────────     │
-│  Evergreen      ─┐        ① Build Package        ⑤ Build Package           │
-│  NeverGreen     ─┼──────▶ ② Real Install         ⑥ Deploy to Share         │
-│  GitHub Release ─┤        ③ Capture Evidence     ⑦ MEMCM / Intune Ready    │
-│  Chocolatey CLI ─┘        ④ Post PR Comment                                 │
-│  (detection only)                    ⬇                                      │
-│                             Human Reviews & Approves PR                     │
-│                                      ⬇                                      │
-│                               Merge to Main  ──────────────────────────▶   │
-│                                                                              │
-│  INPUTS                   GATE                   OUTPUT                     │
-│  apps.json                validate-pr.yml         \\server\PSADTPackages     │
-│  Azure Blob Storage        (required checks)       <App>\<Version>\          │
-│  Branding/branding.json    +1 human approver       deployment-info.json      │
-└─────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────┐
+│                   AUTOMATED PSADT PACKAGING PIPELINE v3.0                 │
+│━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━│
+│                                                                             │
+│  VERSION DETECTION         PR BRANCH TEST         MAIN BRANCH DEPLOY      │
+│  ─────────────────         ──────────────────      ───────────────────     │
+│  ① Git check first    →   ③ Build PSADT pkg  →   ⑦ Build PSADT pkg      │
+│  ② Evergreen          →   ④ Real Install     →   ⑧ Deploy to share      │
+│     NeverGreen             ⑤ Screenshots +         ⑨ MEMCM/Intune ready  │
+│     GitHub Releases         ARP + Shortcuts                                 │
+│     Chocolatey CLI          Registry evidence                               │
+│  (no Choco publishing)  →  ⑥ Post PR comment                             │
+│                                    ⬇                                       │
+│                          👤 Human reviews & approves                       │
+│                                    ⬇                                       │
+│                          ✅ Merge to main ─────────────────────────────► │
+└────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 2️⃣ Version Detection — Priority Chain
+## 2️⃣ APPID Convention
+
+Every package gets a structured unique identifier used in MEMCM, Intune, registry, and audit logs:
+
+```
+<vendor>_<app>_<version>_<lang>_<source>_<revision>[_licensed][_clinical]
+```
+
+```
+google_chrome_124.0.6367.82_en_auto_r1
+│       │       │              │    │  │ └─ r1=first packaging, r2=re-package same version
+│       │       │              │    │  └─── source: auto=pipeline detected, manual=Azure Blob upload
+│       │       │              │    └────── ISO 639-1 language code
+│       │       │              └─────────── numeric version (max 4 segments)
+│       │       └────────────────────────── sanitized app name
+│       └────────────────────────────────── sanitized vendor name (corp suffixes stripped)
+└────────────────────────────────────────── (all lowercase, underscore-delimited)
+
+adobe_acrobatreader_24.3.0_en_auto_r1_licensed
+epic_epicemr_2024.1.0_en_manual_r1_licensed_clinical
+microsoft_vscode_1.88.1_en_auto_r2              ← same version, re-packaged
+siemens_syngo_2024.1.0_en_manual_r1_clinical
+```
+
+| Flag | When added | Set in |
+|------|-----------|--------|
+| `_licensed` | App requires license key | `"isLicensed": true` in apps.json |
+| `_clinical` | Used in clinical/healthcare | `"isClinical": true` in apps.json |
+| `manual` source | Installer uploaded to Azure Blob | Detected automatically |
+| `auto` source | Evergreen/NeverGreen/GitHub/Choco | Detected automatically |
+
+---
+
+## 3️⃣ Version Detection Flow
 
 ```mermaid
 flowchart TD
-    A([apps.json Catalog]) --> B{evergreenApp\n defined?}
-    B -- Yes --> C[Evergreen\nGet-EvergreenApp]
-    C --> D{Result?}
-    D -- ✅ Yes --> DONE([Return version + URI])
-    D -- ❌ No --> E
+    A([apps.json Catalog]) --> B
 
-    B -- No --> E{neverGreenApp\n defined?}
-    E -- Yes --> F[NeverGreen\nGet-NeverGreenApp]
-    F --> G{Result?}
-    G -- ✅ Yes --> DONE
-    G -- ❌ No --> H
+    B{Step 0:\nGit check —\nversion in repo?}
+    B -- ✅ Exists --> C([Mark AlreadyPackaged\nWill become -r2 if re-packaged])
+    B -- ❌ Not found --> D
 
-    E -- No --> H{githubRepo\n defined?}
-    H -- Yes --> I[GitHub Releases\nGet-GitHubRelease]
-    I --> J{Result?}
-    J -- ✅ Yes --> DONE
-    J -- ❌ No --> K
+    C --> D{evergreenApp\ndefined?}
+    D -- Yes --> E["🟢 Evergreen\nGet-EvergreenApp"]
+    E --> F{Result?}
+    F -- ✅ --> DONE
+    F -- ❌ --> G
 
-    H -- No --> K{chocoId\n defined?}
-    K -- Yes --> L[Chocolatey CLI\nGet-ChocoVersion\n⚠️ version only, no URI]
-    L --> M{Result?}
-    M -- ✅ Yes --> DONE
-    M -- ❌ No --> SKIP([SKIPPED — no source resolved])
+    D -- No --> G{neverGreenApp\ndefined?}
+    G -- Yes --> H["🔵 NeverGreen\nGet-NeverGreenApp"]
+    H --> I{Result?}
+    I -- ✅ --> DONE
+    I -- ❌ --> J
 
-    K -- No --> SKIP
+    G -- No --> J{githubRepo\ndefined?}
+    J -- Yes --> K["🟣 GitHub Releases\nGet-GitHubRelease"]
+    K --> L{Result?}
+    L -- ✅ --> DONE
+    L -- ❌ --> M
 
-    style C fill:#4CAF50,color:#fff
-    style F fill:#2196F3,color:#fff
-    style I fill:#9C27B0,color:#fff
-    style L fill:#FF9800,color:#fff
+    J -- No --> M{chocoId\ndefined?}
+    M -- Yes --> N["🟡 Chocolatey CLI\nGet-ChocoVersion\n⚠️ version only, no URI"]
+    N --> O{Result?}
+    O -- ✅ --> DONE
+    O -- ❌ --> SKIP
+
+    M -- No --> SKIP([⛔ SKIPPED\nNo source resolved])
+    DONE([✅ Return version + URI\n→ Build PSADT package])
+
+    style E fill:#4CAF50,color:#fff
+    style H fill:#2196F3,color:#fff
+    style K fill:#9C27B0,color:#fff
+    style N fill:#FF9800,color:#fff
     style DONE fill:#4CAF50,color:#fff
     style SKIP fill:#f44336,color:#fff
+    style C fill:#009688,color:#fff
 ```
 
-> **Note:** Chocolatey is used for **version number detection only**. It does not provide download URLs.
-> Apps resolved via Chocolatey must have their installer uploaded to Azure Blob Storage manually.
+> **Chocolatey** = version detection ONLY. When only Choco resolves a version and no URI exists,
+> upload the installer manually: `.\Scripts\Publish-InstallerToBlob.ps1`
 
 ---
 
-## 3️⃣ PR Branch — Full Lifecycle
+## 4️⃣ Folder Naming — Sanitization
+
+```
+Vendor:  'Google LLC'           →  google           (strip LLC, lowercase)
+         'Microsoft Corporation' →  microsoft        (strip Corporation)
+         'Igor Pavlov'           →  igorpavlov       (remove space)
+         'Zoom Video Comms Inc.'  →  zoomvideo        (strip Inc., lowercase)
+
+App:     'Google Chrome'        →  googlechrome      (remove space)
+         '7-Zip (x64)'          →  7-zip             (strip parenthetical)
+         'Visual C++'           →  visualc           (strip ++)
+
+Version: '24.08.0-beta1'        →  24.8.0            (numeric only, remove leading zeros)
+         'v1.2.3.4.5.6'         →  1.2.3.4           (strip v, max 4 segments)
+         '124.0.6367.82'        →  124.0.6367.82     (valid — keep as-is)
+
+Path:    Apps/google/chrome/124.0.6367.82/
+         Apps/igorpavlov/7-zip/24.8.0/
+         Apps/epic/epicemr/2024.1.0-r2/     ← re-packaged same version
+```
+
+---
+
+## 5️⃣ PR Branch — Full Testing Lifecycle
 
 ```mermaid
 flowchart TD
-    A([Packaging Engineer\nuploads installer.zip\nto Azure Blob Storage]) --> B
+    A([Packager uploads\ninstaller.zip to Azure Blob]) --> B
+    B([Raise Pull Request to main]) --> C
 
-    B([Add / update app\nin apps.json]) --> C([Raise Pull Request\nto main branch])
+    C[validate-pr.yml\nautomatically triggers] --> D[Detect changed apps in PR]
+    D --> E{Azure Blob\nsource?}
+    E -- Yes --> F[☁️ Download installer.zip\nfrom Azure Blob]
+    E -- No  --> G
+    F --> G[🔨 Build PSADT Package\n• Token rendering\n• Org branding\n• APPID generated]
 
-    C --> D[validate-pr.yml\nautomatically triggers]
+    G --> H[🧪 Pester Structural Tests\n• Schema valid\n• No unresolved tokens\n• Manifest complete]
+    H --> HFAIL{Pass?}
+    HFAIL -- ❌ --> BLOCK1([PR blocked: fix tests])
+    HFAIL -- ✅ --> I
 
-    D --> E[Detect changed apps\nin PR]
+    I["📦 REAL Install\npowershell.exe -File Deploy-Application.ps1\n-DeploymentType Install -DeployMode Silent"]
+    I --> J[📸 Screenshot 1 — post-install\n📸 Screenshot 2 — post-install]
+    J --> K["🔍 Collect Evidence\n• ARP entries (ProductCode, Publisher, Version)\n• Shortcuts (Desktop + Start Menu)\n• Registry keys (app-specific hives)"]
+    K --> L["🗑️ REAL Uninstall\n-DeploymentType Uninstall -DeployMode Silent"]
+    L --> M[📸 Screenshot 3 — post-uninstall\n✅ Verify removed from ARP]
 
-    E --> F{Azure Blob\nsource?}
-    F -- Yes --> G[☁️ Download installer.zip\nfrom Azure Blob Storage]
-    F -- No  --> H
+    M --> N["💬 Post PR Comment\n• ✅/❌ Results table\n• ARP evidence table\n• Shortcuts table\n• Registry table\n• Screenshot artifact link"]
 
-    G --> H[🔨 Build PSADT Package\nNew-PSADTPackage.ps1\n• Render template tokens\n• Inject branding\n• MSI metadata enrichment]
+    N --> O{All tests passed?}
+    O -- ❌ --> BLOCK2([PR blocked: fix & re-push])
+    O -- ✅ --> P([PR ready ✅\nAwaiting human approval])
 
-    H --> I[🧪 Pester Structural Tests\n• Schema valid\n• No unresolved tokens\n• Manifest complete]
+    P --> Q{👤 Reviewer\napproves?}
+    Q -- Changes requested --> R([Developer fixes\n→ re-push → re-test])
+    R --> C
+    Q -- ✅ Approved --> MERGE([MERGE to main])
 
-    I --> J{Tests\npassed?}
-    J -- ❌ Fail --> BLOCKED1([PR blocked\n❌ Fix issues])
-
-    J -- ✅ Pass --> K[📦 Real PSADT Install\nDeploy-Application.ps1\n-DeploymentType Install\n-DeployMode Silent]
-
-    K --> L[📸 Screenshot 1 — Post-Install\n📸 Screenshot 2 — Post-Install]
-
-    L --> M[🔍 Collect Evidence\n• ARP entries\n• Shortcuts created\n• Registry keys]
-
-    M --> N[🗑️ Real PSADT Uninstall\nDeploy-Application.ps1\n-DeploymentType Uninstall\n-DeployMode Silent]
-
-    N --> O[📸 Screenshot 3 — Post-Uninstall\n✅ Verify removed from ARP]
-
-    O --> P[💬 Post PR Comment\n• Results table\n• ARP evidence table\n• Shortcuts table\n• Registry table\n• Link to screenshot artifacts]
-
-    P --> Q{All tests\npassed?}
-    Q -- ❌ No --> BLOCKED2([PR blocked\n❌ Fix & re-push])
-    Q -- ✅ Yes --> R([PR marked ready\n✅ Awaiting reviewer approval])
-
-    R --> S{Human reviewer\napproves PR?}
-    S -- ❌ Changes requested --> T([Developer fixes\nand re-pushes])
-    T --> D
-    S -- ✅ Approved --> U([MERGE to main])
-
-    style K fill:#FF9800,color:#fff
-    style L fill:#2196F3,color:#fff
-    style M fill:#9C27B0,color:#fff
-    style N fill:#FF9800,color:#fff
-    style O fill:#2196F3,color:#fff
-    style P fill:#4CAF50,color:#fff
-    style U fill:#4CAF50,color:#fff
-    style BLOCKED1 fill:#f44336,color:#fff
-    style BLOCKED2 fill:#f44336,color:#fff
+    style I fill:#FF9800,color:#fff
+    style J fill:#2196F3,color:#fff
+    style K fill:#9C27B0,color:#fff
+    style L fill:#FF9800,color:#fff
+    style M fill:#2196F3,color:#fff
+    style N fill:#4CAF50,color:#fff
+    style MERGE fill:#4CAF50,color:#fff
+    style BLOCK1 fill:#f44336,color:#fff
+    style BLOCK2 fill:#f44336,color:#fff
 ```
 
 ---
 
-## 4️⃣ Evidence Capture — What Gets Collected
+## 6️⃣ Evidence Captured on PR
 
 ```
-PSADT Install completes
-         │
-         ├── 📸 Screenshot: post_install_1.png   (immediately after)
-         ├── 📸 Screenshot: post_install_2.png   (3s later — UI settled)
-         │
-         ├── 📋 ARP Scan
-         │       HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*
-         │       HKLM:\SOFTWARE\WOW6432Node\...\Uninstall\*
-         │       → DisplayName, Publisher, Version, ProductCode, InstallDate
-         │
-         ├── 🗂️ Shortcut Scan
-         │       %USERPROFILE%\Desktop\*.lnk
-         │       %PUBLIC%\Desktop\*.lnk
-         │       %APPDATA%\Microsoft\Windows\Start Menu\**\*.lnk
-         │       %PROGRAMDATA%\Microsoft\Windows\Start Menu\**\*.lnk
-         │       → Name, Path, Target (resolved via WScript.Shell)
-         │
-         └── 🗝️ Registry Scan
-                 HKLM:\SOFTWARE\<AppName>\
-                 HKCU:\SOFTWARE\<AppName>\
-                 HKLM:\SOFTWARE\PSADTPipeline\<AppName>\
-                 → All key/value pairs
+After PSADT Install:
+  📸 post_install_1.png   → immediately after install
+  📸 post_install_2.png   → 3s pause, UI settled
+  📸 arp_after_install.png
 
-PSADT Uninstall completes
-         │
-         ├── 📸 Screenshot: post_uninstall.png
-         └── ✅ ARP re-scan — verify app is no longer present
+  📋 ARP entries:
+     HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*
+     HKLM:\SOFTWARE\WOW6432Node\...\Uninstall\*
+     → DisplayName, Publisher, Version, ProductCode, InstallDate
+
+  🗂️ Shortcuts found:
+     %PUBLIC%\Desktop\*.lnk
+     %APPDATA%\Microsoft\Windows\Start Menu\**\*.lnk
+     → Name, Full Path, Resolved Target
+
+  🗝️ Registry keys:
+     HKLM:\SOFTWARE\<AppName>\
+     HKLM:\SOFTWARE\PSADTPipeline\<AppName>\
+     → Key name + value
+
+After PSADT Uninstall:
+  📸 post_uninstall.png
+  ✅ ARP re-scan → confirm app is GONE
 ```
 
 ---
 
-## 5️⃣ PR Comment Structure (Auto-Posted by CI)
+## 7️⃣ PR Comment Preview
 
 ```
-╔═══════════════════════════════════════════════════════════════════╗
-║ ✅ PSADT Package Test Report: `7-Zip` v`24.08.0`                 ║
-║ Source: Evergreen | Run: #42 | Tested by: CI (windows-latest)    ║
-╠═══════════════════════════════════════════════════════════════════╣
-║ Check                              │ Result                       ║
-║ Pester structural tests            │ ✅ Passed                    ║
-║ PSADT Install (exit code)          │ ✅ 0                         ║
-║ App found in ARP after install     │ ✅ Yes                       ║
-║ PSADT Uninstall (exit code)        │ ✅ 0                         ║
-║ App removed from ARP after uninstall│ ✅ Yes                      ║
-╠═══════════════════════════════════════════════════════════════════╣
-║ ARP Evidence Table                                                ║
-║ DisplayName │ Version │ Publisher │ InstallDate │ ProductCode     ║
-║ 7-Zip 24.08 │ 24.08.0 │ Igor Pavlov│ 20260309  │ {GUID...}       ║
-╠═══════════════════════════════════════════════════════════════════╣
-║ Shortcuts Created                                                 ║
-║ 7-Zip File Manager.lnk │ C:\ProgramData\...\7-Zip\...           ║
-╠═══════════════════════════════════════════════════════════════════╣
-║ 📸 Screenshots → See artifacts: psadt-test-evidence-7-Zip-42     ║
-╠═══════════════════════════════════════════════════════════════════╣
-║ ✅ Ready to Merge                                                 ║
-║ A reviewer must approve this PR before merging to main.          ║
-╚═══════════════════════════════════════════════════════════════════╝
+╔══════════════════════════════════════════════════════════════════════╗
+║ ✅ PSADT Package Test Report: `7-Zip` v`24.8.0`                     ║
+║ APPID: igorpavlov_7-zip_24.8.0_en_auto_r1                           ║
+║ Source: Evergreen | Run: #42 | Tested by: CI (windows-latest)       ║
+╠══════════════════════════════════════════════════════════════════════╣
+║ CHECK                              RESULT                            ║
+║ Pester structural tests            ✅ Passed                         ║
+║ PSADT Install exit code            ✅ 0                              ║
+║ App found in ARP after install     ✅ Yes                            ║
+║ PSADT Uninstall exit code          ✅ 0                              ║
+║ App removed from ARP               ✅ Yes                            ║
+╠══════════════════════════════════════════════════════════════════════╣
+║ ARP: 7-Zip 24.8.0 | Igor Pavlov | 20260309 | {23170F69-...}        ║
+║ Shortcut: 7-Zip File Manager.lnk → C:\Program Files\7-Zip\7zFM.exe ║
+╠══════════════════════════════════════════════════════════════════════╣
+║ 📸 Screenshots → artifact: psadt-test-evidence-7-Zip-42             ║
+╠══════════════════════════════════════════════════════════════════════╣
+║ ✅ Ready to Merge — reviewer must approve PR before merge to main   ║
+╚══════════════════════════════════════════════════════════════════════╝
 ```
 
 ---
 
-## 6️⃣ Merge to Main — Build & Deploy
+## 8️⃣ Merge to Main — Build & Deploy
 
 ```mermaid
 flowchart TD
-    A([PR Merged to main]) --> B[build-and-deploy-enterprise.yml\ntriggers automatically]
+    A([PR Merged to main]) --> B[build-and-deploy-enterprise.yml\nautomatically triggers]
+    B --> C[Detect changed Apps/ folders]
+    C --> D[🔑 Azure OIDC Login\nFederated identity — no stored creds]
+    D --> E[☁️ Download installer.zip\nfrom Azure Blob Storage]
+    E --> F[🔨 Build Full PSADT Package\n• APPID generated\n• All tokens rendered\n• Org branding injected]
+    F --> G[✅ Validate: zero unresolved tokens]
+    G --> H[🌐 Connect to network share]
+    H --> I["📤 Deploy to Network Share\n\\\\server\\PSADTPackages\\<vendor>\\<app>\\<version>\\"]
+    I --> J["📋 Write deployment-info.json\n• MEMCM content source\n• Install / Uninstall commands\n• ProductCode GUID\n• APPID"]
+    J --> K[🏷️ GitHub Release\n• Tag: <AppName>-v<Version>\n• Share path in body\n• MEMCM + Intune commands]
+    K --> DONE(["✅ Package ready!\n MEMCM + Intune can now consume it"])
 
-    B --> C[Detect changed\nApps/ folders]
-
-    C --> D[🧪 Run Pester Tests\n- Same structural checks\n- Fail-fast gate]
-
-    D --> E[🔑 Azure OIDC Login\nFederated identity\nno stored credentials]
-
-    E --> F{Installer in\nFiles/?}
-    F -- No  --> G[☁️ Download installer.zip\nfrom Azure Blob Storage]
-    F -- Yes --> H
-    G --> H
-
-    H[🔨 Build Full PSADT Package\n• Download installer → Files/\n• Render all 18+ tokens\n• Inject org branding\n• MSI COM introspection]
-
-    H --> I[✅ Validate\n• Zero unresolved tokens\n• Manifest complete]
-
-    I --> J[🌐 Connect to Network Share\n\\\\server\\PSADTPackages\n• UNC auth if needed\n• Test connectivity]
-
-    J --> K[📤 Deploy to Network Share\n\\\\server\\PSADTPackages\\AppName\\Version\\\n• Deploy-Application.ps1\n• AppDeployToolkit/\n• Files/ ← installer\n• deployment-info.json]
-
-    K --> L[📋 Write deployment-info.json\n• MEMCM install command\n• Intune install command\n• ProductCode\n• ContentSourcePath]
-
-    L --> M[🏷️ GitHub Release\n• Tag: AppName-vVersion\n• Body: share path + install cmds\n• Build number + actor]
-
-    M --> DONE([✅ Done!\nPackage ready for MEMCM / Intune])
-
+    style D fill:#0078D4,color:#fff
     style E fill:#0078D4,color:#fff
-    style G fill:#0078D4,color:#fff
-    style K fill:#4CAF50,color:#fff
+    style I fill:#4CAF50,color:#fff
     style DONE fill:#4CAF50,color:#fff
 ```
 
 ---
 
-## 7️⃣ Network Share → MEMCM / Intune
+## 9️⃣ Network Share → MEMCM / Intune
 
 ```
 \\fileserver\PSADTPackages\
-└── 7-Zip\
-    └── 24.08.0\
-        ├── Deploy-Application.ps1       ← Run this
-        ├── package-manifest.json
-        ├── deployment-info.json         ← Copy values from here
-        ├── AppDeployToolkit\
-        │   └── AppDeployToolkitLogo.png ← Org logo
-        ├── Files\
-        │   └── 7z2408-x64.msi           ← Installer (from Azure Blob)
-        └── SupportFiles\
+└── google\
+    └── chrome\
+        └── 124.0.6367.82\
+            ├── Deploy-Application.ps1
+            ├── package-manifest.json
+            ├── deployment-info.json         ← copy values into MEMCM/Intune from here
+            ├── AppDeployToolkit\
+            │   └── AppDeployToolkitLogo.png ← org logo
+            └── Files\
+                └── googlechrome.msi
 
-       ┌────────────────────────────────────────────────────────┐
-       │                    MEMCM / ConfigMgr                   │
-       │  Content Source   : \\fileserver\PSADTPackages\7-Zip\  │
-       │  Install Program  : powershell.exe -ExecutionPolicy    │
-       │                     Bypass -File Deploy-Application.ps1│
-       │                     -DeploymentType Install            │
-       │                     -DeployMode Silent                 │
-       │  Detection Method : MSI ProductCode {GUID}            │
-       └────────────────────────────────────────────────────────┘
+APPID in package-manifest.json:
+  google_chrome_124.0.6367.82_en_auto_r1
 
-       ┌────────────────────────────────────────────────────────┐
-       │               Microsoft Intune (Win32 App)             │
-       │  Step 1: IntuneWinAppUtil.exe                          │
-       │          -c \\server\PSADTPackages\7-Zip\24.08.0       │
-       │          -s Deploy-Application.ps1 -o C:\Output        │
-       │  Step 2: Upload Deploy-Application.intunewin           │
-       │  Install cmd: (same as MEMCM above)                    │
-       │  Detection: MSI ProductCode {GUID}                     │
-       └────────────────────────────────────────────────────────┘
+╔════════════════════════════════════════════════════════════════╗
+║                      MEMCM / ConfigMgr                        ║
+║  Content Source : \\server\PSADTPackages\google\chrome\...   ║
+║  Install Cmd    : powershell.exe -ExecutionPolicy Bypass      ║
+║                   -File "Deploy-Application.ps1"              ║
+║                   -DeploymentType Install -DeployMode Silent  ║
+║  Detection      : MSI ProductCode {GUID}                      ║
+╚════════════════════════════════════════════════════════════════╝
+
+╔════════════════════════════════════════════════════════════════╗
+║              Microsoft Intune (Win32 App)                      ║
+║  1. IntuneWinAppUtil.exe -c \\server\...\chrome\124.0...      ║
+║     -s Deploy-Application.ps1 -o C:\output                    ║
+║  2. Upload Deploy-Application.intunewin                        ║
+║  3. Install/Uninstall commands = same as MEMCM above          ║
+║  4. Detection = MSI ProductCode {GUID}                        ║
+╚════════════════════════════════════════════════════════════════╝
 ```
 
 ---
 
-## 8️⃣ Complete Lifecycle Timeline
+## 🔟 Complete Day-N Timeline
 
 ```
-Day 0 (Once):
-  - Configure Azure Blob Storage container: psadt-packages
-  - Configure network share: \\server\PSADTPackages
-  - Set GitHub Secrets (Azure OIDC, share credentials)
-  - Set branch protection: require validate-pr + 1 approver
+── PACKAGER ──────────────────────────────────────────────────────────
+  Day N, 9:00am:
+  1. Download installer from vendor site
+  2. Upload to Azure Blob:
+       .\Scripts\Publish-InstallerToBlob.ps1
+       -AppName 'GoogleChrome' -Version '125.0.0.0'
+       -InstallerPath '.\googlechrome_125.msi'
+  3. Update apps.json (or version auto-detected by nightly Check)
+  4. Raise Pull Request → main
 
-Day N — New App or New Version:
-  ┌──────────────────────────────────────────────────────┐
-  │  PACKAGING ENGINEER                                  │
-  │                                                      │
-  │  1. Download installer from vendor                   │
-  │  2. Upload to Azure Blob:                            │
-  │       .\Scripts\Publish-InstallerToBlob.ps1          │
-  │       -AppName '7-Zip' -Version '24.09.0'           │
-  │       -InstallerPath '.\7z2409-x64.msi'             │
-  │  3. Update apps.json (or auto-updated by nightly CI) │
-  │  4. Raise Pull Request to main                       │
-  └──────────────────────────────────────────────────────┘
-                         │
-                         ▼
-  ┌──────────────────────────────────────────────────────┐
-  │  CI (validate-pr.yml) — AUTOMATIC                    │
-  │                                                      │
-  │  5. Download installer from Azure Blob               │
-  │  6. Build PSADT package                              │
-  │  7. REAL Install → screenshots + ARP evidence        │
-  │  8. REAL Uninstall → verify removed                  │
-  │  9. Post evidence comment on PR                      │
-  └──────────────────────────────────────────────────────┘
-                         │
-                         ▼
-  ┌──────────────────────────────────────────────────────┐
-  │  REVIEWER (Human)                                    │
-  │                                                      │
-  │  10. Review PR comment (test results + screenshots)  │
-  │  11. Optionally test in lab environment              │
-  │  12. Approve PR (GitHub review approval)             │
-  │  13. Merge to main                                   │
-  └──────────────────────────────────────────────────────┘
-                         │
-                         ▼
-  ┌──────────────────────────────────────────────────────┐
-  │  CI (build-and-deploy-enterprise.yml) — AUTOMATIC    │
-  │                                                      │
-  │  14. Download from Azure Blob                        │
-  │  15. Build final PSADT package                       │
-  │  16. Deploy to \\server\PSADTPackages\7-Zip\24.09.0  │
-  │  17. Create GitHub Release                           │
-  └──────────────────────────────────────────────────────┘
-                         │
-                         ▼
-  ┌──────────────────────────────────────────────────────┐
-  │  SCCM / INTUNE ADMIN                                 │
-  │                                                      │
-  │  18. Open deployment-info.json                       │
-  │  19. Copy ContentSourcePath, InstallProgram,         │
-  │      UninstallProgram, DetectionMethod               │
-  │  20. Create MEMCM Application OR                     │
-  │      Create Intune Win32 App                         │
-  │  21. Deploy to collections/groups                    │
-  └──────────────────────────────────────────────────────┘
+── CI (validate-pr.yml) — AUTOMATIC ──────────────────────────────────
+  4 minutes later:
+  5.  Download installer from Azure Blob
+  6.  Build PSADT package (APPID: google_chrome_125.0_en_auto_r1)
+  7.  Pester structural tests
+  8.  REAL Install → 2× screenshots + ARP + shortcuts + registry
+  9.  REAL Uninstall → verify removed
+  10. Post evidence comment on PR
+
+── REVIEWER — HUMAN ──────────────────────────────────────────────────
+  Day N, 11:00am:
+  11. Review PR comment (pass/fail table + ARP + screenshots)
+  12. Optionally test in lab
+  13. Approve PR
+  14. Merge
+
+── CI (build-and-deploy-enterprise.yml) — AUTOMATIC ──────────────────
+  Triggered by merge:
+  15. Download from Azure Blob
+  16. Build final PSADT package
+  17. Deploy to \\server\PSADTPackages\google\chrome\125.0\
+  18. GitHub Release created
+
+── SCCM / INTUNE ADMIN ───────────────────────────────────────────────
+  Day N, 2:00pm:
+  19. Open deployment-info.json
+  20. Copy APPID, ContentSourcePath, InstallProgram, DetectionMethod
+  21. Create MEMCM Application or Intune Win32 App
+  22. Deploy to collections / groups
 ```
 
 ---
 
-## 9️⃣ Data Sources & Roles At-a-Glance
-
-| Component | Role | Who configures |
-|-----------|------|---------------|
-| `apps.json` | Master app catalog | Packaging Engineer |
-| `Branding/branding.json` | Org logo, name, support details | IT Admin (once) |
-| Azure Blob Storage | Installer file repository | Packaging Engineer (per release) |
-| `Evergreen` module | Version/URI auto-detection (1st source) | Automatic |
-| `NeverGreen` module | Version/URI auto-detection (2nd source) | Automatic |
-| `Get-GitHubRelease.ps1` | Version/URI auto-detection (3rd source) | Automatic |
-| `Get-ChocoVersion.ps1` | Version detection only (4th source) | Automatic |
-| GitHub Actions Runner | Build + test environment | CI/CD system |
-| `validate-pr.yml` | Full install/uninstall test gate | Triggers automatically |
-| `build-and-deploy-enterprise.yml` | Final build + network share deploy | Triggers on merge |
-| Network Share | Final package storage | IT Admin (configure once) |
-| MEMCM / Intune | App distribution to endpoints | SCCM/Intune Admin |
-
----
-
-*Generated: 2026-03-09 | Pipeline version: v2.0 (Enterprise PSADT-only, Azure Blob + Network Share)*
+*Generated: 2026-03-09 | Pipeline version: v3.0 — APPID v2 with licensed/clinical flags*

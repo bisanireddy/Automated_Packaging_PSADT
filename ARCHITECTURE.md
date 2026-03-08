@@ -1,616 +1,333 @@
-# 📦 How the Automated PSADT Packaging Pipeline Works
+# 📦 Automated PSADT Packaging Pipeline — Architecture Guide
 
-> A plain-English guide for application packaging engineers and IT administrators.
-
----
-
-## 🎯 What Problem Does This Solve?
-
-Manually packaging software is slow and error-prone:
-- You have to find the download URL yourself
-- You have to check for new versions yourself
-- Each package needs the same boilerplate PSADT script, manually filled in
-- Publishing to Chocolatey is a manual step
-
-**This pipeline does all of that automatically.** You define an app once in a catalog file, and the system handles everything else — forever.
+> Plain-English guide for application packaging engineers and IT administrators.
+> For visual flow diagrams, see [FLOW-DIAGRAM.md](./FLOW-DIAGRAM.md).
 
 ---
 
-## 🗺️ The Big Picture
+## 🎯 What This Pipeline Does
 
-Think of the pipeline as a **factory assembly line** with four stations:
+Automates the full lifecycle of enterprise Windows application packaging:
 
-```
-┌──────────────┐    ┌──────────────┐    ┌──────────────┐    ┌──────────────┐
-│   STATION 1  │    │   STATION 2  │    │   STATION 3  │    │   STATION 4  │
-│              │    │              │    │              │    │              │
-│  🔍 Detect   │───▶│  🔨 Build    │───▶│  ✅ Review   │───▶│  🚀 Publish  │
-│  New Version │    │  PSADT Pkg   │    │  (GitHub PR) │    │  to Choco    │
-│              │    │              │    │              │    │              │
-│  Runs nightly│    │  Auto-branded│    │  Human checks│    │  On merge    │
-└──────────────┘    └──────────────┘    └──────────────┘    └──────────────┘
-```
-
-The whole cycle — from "new version exists" to "published on Chocolatey" — requires **one human action**: approving a pull request.
+| Stage | What happens |
+|-------|-------------|
+| **Version Detection** | Evergreen → NeverGreen → GitHub Releases → Chocolatey CLI (4 sources, auto-fallback) |
+| **PR Branch Test** | Real install + uninstall on Windows runner, screenshots, ARP, shortcuts, registry captured |
+| **Human Gate** | Reviewer sees evidence — must approve PR before merge |
+| **Network Share Deploy** | PSADT package copied to `\\server\PSADTPackages\` for MEMCM / Intune |
 
 ---
 
-## 🗂️ Key Files at a Glance
+## 🗂️ Canonical Folder Structure
 
-| File | What it is | Who touches it |
-|------|-----------|----------------|
-| `apps.json` | Your list of managed apps | **You** — add apps here |
-| `Branding/branding.json` | Org logo, name, support email | **You** — set once |
-| `Scripts/Get-AppVersions.ps1` | Finds latest version for each app | Runs automatically |
-| `Scripts/New-PSADTPackage.ps1` | Builds the PSADT deployment package | Runs automatically |
-| `Scripts/New-ChocoPackage.ps1` | Creates the Chocolatey `.nupkg` | Runs automatically |
-| `Scripts/Invoke-VersionCheck.ps1` | Nightly "brain" — detects changes, opens PRs | Runs on schedule |
-| `Templates/Deploy-Application.ps1.tmpl` | PSADT script blueprint | Edit if you need custom install steps |
-| `.github/workflows/version-check.yml` | GitHub Actions: nightly check | Configure schedule here |
-| `.github/workflows/build-and-publish.yml` | GitHub Actions: build + publish | Configure publish target here |
-
----
-
-## 📋 Station 1 — Detecting New Versions
-
-Every night at 6 AM UTC, the pipeline asks: *"Is there a newer version of any app?"*
-
-### Where it looks (in priority order)
-
-```
-App in apps.json
-       │
-       ▼
-① Evergreen ──── Uses the vendor's own API feed
-       │         Most reliable. Covers 400+ apps.
-       │ (not found)
-       ▼
-② NeverGreen ─── Scrapes the vendor's website
-       │         Fallback for apps not in Evergreen.
-       │ (not found)
-       ▼
-③ GitHub Releases ─ Calls the GitHub API
-                  For apps distributed via GitHub.
-                  Add "githubRepo": "owner/repo" to apps.json.
-```
-
-> [!TIP]
-> To find if an app is in Evergreen, run:
-> ```powershell
-> Find-EvergreenApp -Name 'Chrome' | Select-Object Application, Name
-> ```
-
-### What it returns
-
-For each app, the resolver produces:
-
-```
-App: Google Chrome
-Version: 124.0.6367.82
-Download URL: https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi
-SHA256: ABC123...
-Source: Evergreen
-```
-
----
-
-## 🔍 Bonus: Reading the MSI Directly
-
-For **MSI installers**, the pipeline goes one step further — it actually opens the installer file and reads its internal database to get ground-truth metadata.
-
-### What it extracts (via Windows COM)
-
-| MSI Property | Example | Why it matters |
-|-------------|---------|----------------|
-| `ProductCode` | `{75BDEFC7-6E84-55FF-...}` | Used for silent uninstall — this GUID is the "official" ID |
-| `Manufacturer` | `Igor Pavlov` | The real vendor name, not what you typed in apps.json |
-| `ProductVersion` | `24.08.0` | The exact version Windows registers — might differ from Evergreen's string |
-
-> [!NOTE]
-> If MSI inspection fails for any reason (e.g. download is slow), the pipeline continues using the catalog defaults. It never blocks on this step.
-
----
-
-## 🔨 Station 2 — Building the PSADT Package
-
-Once a new version is detected, the pipeline builds a complete PSADT v4 deployment package.
-
-### What gets created
+Every package lives at a predictable, machine-readable path:
 
 ```
 Apps/
-└── GoogleChrome/
-    └── 124.0.6367.82/
-        ├── Deploy-Application.ps1   ← The main script (fully populated)
-        ├── package-manifest.json    ← Snapshot of all metadata
-        ├── AppDeployToolkit/
-        │   ├── AppDeployToolkitLogo.png  ← YOUR org logo
-        │   └── ... (PSADT v4 toolkit files)
-        ├── Files/                   ← Installer goes here (if pre-downloaded)
-        └── SupportFiles/            ← Config files, license keys, etc.
+└── <vendorfolder>/          ← lowercase, corp suffixes stripped
+    └── <appfolder>/         ← lowercase, no special chars
+        └── <versionfolder>/ ← numeric only, max 4 segments
+            ├── Deploy-Application.ps1
+            ├── package-manifest.json
+            ├── AppDeployToolkit/    ← PSADT runtime + org logo
+            ├── Files/               ← installer (from Azure Blob or URI)
+            └── SupportFiles/
 ```
 
-### How the script gets populated
+### Folder Sanitization Rules
 
-The `Deploy-Application.ps1` you see in each app folder is **not hand-written**. It's generated from a blueprint (`Templates/Deploy-Application.ps1.tmpl`) with placeholders that get filled in automatically:
+| Input | Output | Rule applied |
+|-------|--------|-------------|
+| `Google LLC` | `google` | Strip `LLC`, lowercase |
+| `Microsoft Corporation` | `microsoft` | Strip `Corporation`, lowercase |
+| `Igor Pavlov` | `igorpavlov` | Remove space, lowercase |
+| `Adobe Systems Incorporated` | `adobesystems` | Strip `Incorporated`, lowercase |
+| `7-Zip (x64)` | `7-zip` | Strip parenthetical, lowercase |
+| `Google Chrome` | `googlechrome` | Remove space, lowercase |
+| `Visual C++ Redistributable` | `visualcredistributable` | Strip `++`, lowercase |
+| `24.08.0-beta1` | `24.8.0` | Numeric prefix only, remove leading zeros |
+| `v1.2.3.4.5.6` | `1.2.3.4` | Strip `v`, max 4 segments |
 
-```
-{{APP_NAME}}      → Google Chrome
-{{APP_VERSION}}   → 124.0.6367.82
-{{APP_VENDOR}}    → Google LLC         ← from MSI database
-{{SILENT_ARGS}}   → /qn /norestart ALLUSERS=1
-{{INSTALLER_URI}} → https://dl.google.com/...
-{{INSTALLER_HASH}}→ ABC123...          ← verified at install time
-{{ORG_NAME}}      → Contoso IT         ← from branding.json
-{{SUPPORT_EMAIL}} → helpdesk@contoso.com
-{{HELPDESK_URL}}  → https://helpdesk.contoso.com
-{{PRODUCT_CODE}}  → {GUID}             ← from MSI database, used for uninstall
-...and 8 more
-```
-
-> [!IMPORTANT]
-> **Zero tokens should remain** in the rendered script. The Pester tests verify this automatically — any `{{TOKEN}}` left unreplaced will fail the CI build.
-
-### What the generated script does at install time
-
-```
-1. Show welcome dialog → user can defer up to 3 times
-2. Close conflicting processes (e.g. old Chrome windows)
-3. Show progress bar: "Downloading Google Chrome..."
-4. Download installer from vendor URL
-5. Verify SHA256 hash → abort if mismatch (security check)
-6. Show progress bar: "Installing Google Chrome..."
-7. Run silent install (MSI: msiexec, EXE: process, MSIX: Add-AppxPackage)
-8. Show completion dialog with org support contact info
-```
-
-### Branding in the UI
-
-Every dialog shown to the user displays your org's branding:
-- **Your logo** at the top (replaces PSADT default banner)
-- **Your org name** in dialog titles
-- **Your helpdesk URL + phone** in the completion/error messages
+Script: `Scripts/ConvertTo-PSADTFolderName.ps1`
 
 ---
 
-## ✅ Station 3 — Human Review via Pull Request
+## 🏷️ APPID — Unique Package Identifier
 
-After generating the package, the pipeline **does not auto-merge**. It opens a GitHub Pull Request for a human to review.
+Every PSADT package gets a structured APPID used throughout MEMCM object names, Intune app names, registry keys, and audit logs.
 
-### What the PR looks like
-
-**Title:** `[Auto] Google Chrome updated## 🚀 Station 4 — Enterprise Publish (PSADT → Azure Blob → Network Share → MEMCM/Intune)
-
-> [!IMPORTANT]
-> This is the **enterprise publish path** — designed for organizations using **MEMCM (ConfigMgr)** and **Microsoft Intune** instead of (or alongside) Chocolatey.
-
-### The Two-Path Architecture
+### Format
 
 ```
-                        ┌──────── Chocolatey Path ──────────┐
-                        │  .nupkg → choco push → community  │
-                        └───────────────────────────────────┘
-
-Apps/<Name>/<Version>/ ──┤
-                        └──────── Enterprise Path ───────────────────────────┐
-                                                                              │
-  Azure Blob Storage            Network Share              MEMCM / Intune     │
-  ┌───────────────────┐   CI   ┌──────────────────┐       ┌──────────────┐  │
-  │ packages/         │  ────▶ │ \\server\PSADTPkg │ ────▶ │  ConfigMgr  │  │
-  │  7-Zip/           │        │  7-Zip\24.08.0\  │       │  Intune     │  │
-  │    24.08.0/       │        │    Deploy-App.ps1 │       └──────────────┘  │
-  │      installer.zip│        │    AppDeployToolkit│                         │
-  └───────────────────┘        │    Files\ (MSI)   │                         │
-                               └──────────────────┘                          │
-                                                                              │
-└─────────────────────────────────────────────────────────────────────────────┘
+<vendor>_<app>_<version>_<lang>_<source>_<revision>[_licensed][_clinical]
 ```
 
-### Step-by-step: What happens when a PR is merged
+| Segment | Description | Example |
+|---------|-------------|---------|
+| `vendor` | Sanitized vendor folder name | `google` |
+| `app` | Sanitized app folder name | `chrome` |
+| `version` | Numeric version (max 4 segments) | `124.0.6367.82` |
+| `lang` | ISO 639-1 two-letter language code | `en` |
+| `source` | `auto` = detected by pipeline; `manual` = uploaded to Azure Blob | `auto` |
+| `revision` | `r1` = first packaging; `r2`, `r3` = re-package same version | `r1` |
+| `_licensed` | *(optional)* Appended when `isLicensed: true` in apps.json | |
+| `_clinical` | *(optional)* Appended when `isClinical: true` in apps.json | |
+
+### APPID Examples
 
 ```
-1. 🔎 CI detects changed Apps/<Name>/<Version>/ folders
-2. 🧪 Pester tests run → blocks if any fail
-3. 🔑 Login to Azure (OIDC / federated, no stored secrets)
-4. ☁️ Download installer.zip from Azure Blob Storage
-        packages/<AppName>/<Version>/installer.zip
-5. 📦 Extract zip → place installer in Files/ folder
-6. 🔨 Build full PSADT package (rendered template + org branding + MSI metadata)
-7. ✅ Validate: no unresolved {{TOKENS}}, manifest valid
-8. 📤 Copy package to network share:
-        \\fileserver\PSADTPackages\<AppName>\<Version>\
-9. 📋 Write deployment-info.json with MEMCM + Intune commands
-10. 🏷️ Create GitHub Release (links to share path, build number)
+google_chrome_124.0.6367.82_en_auto_r1
+microsoft_vscode_1.88.1_en_auto_r1
+microsoft_vscode_1.88.1_en_auto_r2          ← same version, re-packaged
+adobe_acrobatreader_24.3.0_en_auto_r1_licensed
+epic_epicemr_2024.1.0_en_manual_r1_licensed_clinical
+siemens_syngo_2024.1.0_en_manual_r1_clinical
 ```
+
+> **Note on `_licensed` and `_clinical`**: These flags are supported in the code today but are **optional** — only set them in `apps.json` when you need them. They allow MEMCM/Intune admins to filter apps by compliance category at a glance.
 
 ---
 
-## ☁️ Azure Blob Storage — How Installer Files Are Stored
+## 📋 apps.json — App Catalog
 
-### Blob path convention
+The master list of apps to track and package.
 
-```
-Container: psadt-packages
-│
-└── packages/
-    ├── 7-Zip/
-    │   ├── 24.07.0/
-    │   │   ├── installer.zip    ← contains: 7z2407-x64.msi
-    │   │   └── metadata.json    ← who uploaded, when
-    │   └── 24.08.0/
-    │       ├── installer.zip
-    │       └── metadata.json
-    ├── GoogleChrome/
-    │   └── 124.0.6367.82/
-    │       └── installer.zip    ← contains: ChromeSetup.msi + corp-settings.mst
-    └── OfficeProPlus/
-        └── 2024.0/
-            └── installer.zip    ← can contain multiple files (setup.exe + config.xml)
-```
+### Field Reference
 
-### How to upload a new installer (packaging engineer)
-
-```powershell
-# Upload a single MSI
-.\Scripts\Publish-InstallerToBlob.ps1 `
-    -AppName '7-Zip' `
-    -Version '24.08.0' `
-    -InstallerPath 'C:\Downloads\7z2408-x64.msi'
-
-# Upload MSI + MST transform + config file together
-.\Scripts\Publish-InstallerToBlob.ps1 `
-    -AppName 'OfficeApp' -Version '2.0.1' `
-    -InstallerPath 'C:\Downloads\setup.msi' `
-    -SupportFiles @('C:\Downloads\settings.mst', 'C:\Downloads\config.xml')
-```
-
-The script will:
-1. Zip all files into `installer.zip`
-2. Upload to `packages/<AppName>/<Version>/installer.zip`
-3. Print the next steps (add to apps.json, raise PR)
-
-> [!TIP]
-> You can also manually upload via Azure Portal or Azure Storage Explorer — just follow the `packages/<AppName>/<Version>/installer.zip` naming convention.
-
----
-
-## 🧪 PR Validation — Automated Testing Before Merge
-
-The `validate-pr.yml` workflow runs **automatically every time a PR is raised** to `main`. It acts as a gate — the PR cannot be merged until all checks pass.
-
-### What the PR validation does
-
-```
-PR raised to main
-       │
-       ▼
-① Detect which apps changed in this PR
-       │
-       ▼
-② For each changed app:
-   ┌──────────────────────────────────────────┐
-   │ a. If from Azure Blob → download installer│
-   │ b. Generate PSADT package locally         │
-   │ c. Run Pester test suite                  │
-   │ d. Check: zero unresolved {{TOKENS}}      │
-   │ e. Check: package-manifest.json exists    │
-   └──────────────────────────────────────────┘
-       │
-       ▼
-③ Post result comment on the PR:
-```
-
-**PR comment on success:**
-```
-✅ Package Validation: `7-Zip` 24.08.0
-
-| Check          | Result                  |
-|----------------|-------------------------|
-| Pester Tests   | ✅ Passed               |
-| Token Rendering| ✅ No unresolved tokens |
-| Manifest       | ✅ Valid                |
-
-This package is ready to merge. On merge, the full PSADT package
-will be built and deployed to the network share.
-```
-
-**PR comment on failure:**
-```
-❌ Package Validation: `7-Zip` 24.08.0
-
-| Check          | Result        |
-|----------------|---------------|
-| Pester Tests   | ❌ Failed     |
-| Token Rendering| ❌ Check logs |
-
-Fix the issues above before merging.
-```
-
----
-
-## 🌐 Network Share — What Gets Deployed There
-
-After the enterprise CI/CD runs, the network share path contains a **complete, self-contained PSADT package**:
-
-```
-\\fileserver\PSADTPackages\
-└── 7-Zip\
-    └── 24.08.0\
-        ├── Deploy-Application.ps1       ← Ready to run
-        ├── package-manifest.json        ← Package metadata
-        ├── deployment-info.json         ← MEMCM + Intune config (auto-generated)
-        ├── AppDeployToolkit\
-        │   ├── AppDeployToolkitLogo.png ← Your org logo
-        │   └── ... (PSADT v4 toolkit)
-        ├── Files\
-        │   └── 7z2408-x64.msi           ← Installer (from Azure Blob)
-        └── SupportFiles\               ← Config, transforms, etc.
-```
-
-### The `deployment-info.json` (auto-generated)
-
-```json
+```jsonc
 {
-  "AppName": "7-Zip",
-  "Version": "24.08.0",
-  "ProductCode": "{GUID-HERE}",
-  "NetworkSharePath": "\\\\fileserver\\PSADTPackages\\7-Zip\\24.08.0",
-  "DeployedBy": "CI-Pipeline",
-  "DeployedOn": "2026-03-08T18:05:00Z",
-  "MEMCM": {
-    "ContentSourcePath": "\\\\fileserver\\PSADTPackages\\7-Zip\\24.08.0",
-    "InstallProgram": "powershell.exe -ExecutionPolicy Bypass -File \"Deploy-Application.ps1\" -DeploymentType Install -DeployMode Silent",
-    "UninstallProgram": "powershell.exe -ExecutionPolicy Bypass -File \"Deploy-Application.ps1\" -DeploymentType Uninstall -DeployMode Silent",
-    "DetectionMethod": "Registry / ProductCode: {GUID-HERE}"
-  },
-  "Intune": {
-    "InstallCommand": "powershell.exe -ExecutionPolicy Bypass -File \"Deploy-Application.ps1\" -DeploymentType Install -DeployMode Silent",
-    "UninstallCommand": "powershell.exe -ExecutionPolicy Bypass -File \"Deploy-Application.ps1\" -DeploymentType Uninstall -DeployMode Silent",
-    "DetectionRule": "MSI ProductCode: {GUID-HERE}"
-  }
+  // REQUIRED
+  "name": "GoogleChrome",                    // Internal name (no spaces)
+  "vendor": "Google LLC",                    // Will be sanitized for folder/APPID
+  "installType": "MSI",                      // MSI | EXE | MSIX
+  "silentArgs": "/qn /norestart ALLUSERS=1",
+  "uninstallArgs": "/qn /norestart",
+  "description": "Google Chrome browser.",
+
+  // VERSION SOURCES (at least one required — priority: Evergreen → NeverGreen → githubRepo → chocoId)
+  "evergreenApp": "GoogleChrome",            // Evergreen module app name
+  "evergreenFilter": { "Architecture": "x64", "Channel": "stable" },
+  "neverGreenApp": null,                     // NeverGreen app name
+  "githubRepo": null,                        // "owner/repo" for GitHub Releases
+  "chocoId": "googlechrome",                 // Chocolatey ID (version DETECTION only)
+
+  // OPTIONAL
+  "language": "en",        // ISO 639-1 2-letter code. Default: "en"
+  "isLicensed": false,     // true → appends _licensed to APPID
+  "isClinical": false,     // true → appends _clinical to APPID
+  "azureBlobPath": null,   // "packages/AppName/Version/installer.zip" (overrides URI)
+  "directDownloadUri": null // direct HTTPS download URL override
 }
 ```
 
----
+### Version Source Priority
 
-## 🖥️ Configuring in MEMCM (ConfigMgr)
+```
+1. evergreenApp  → Get-EvergreenApp  (most reliable — vendor API)
+2. neverGreenApp → Get-NeverGreenApp (web scrape fallback)
+3. githubRepo    → Get-GitHubRelease (for GitHub-hosted apps)
+4. chocoId       → Get-ChocoVersion  (version number only — no download URI)
+```
 
-Use the values from `deployment-info.json` to quickly configure the app:
-
-| MEMCM Field | Value |
-|------------|-------|
-| **Content Source** | `\\fileserver\PSADTPackages\7-Zip\24.08.0` |
-| **Install Program** | `powershell.exe -ExecutionPolicy Bypass -File "Deploy-Application.ps1" -DeploymentType Install -DeployMode Silent` |
-| **Uninstall Program** | `powershell.exe -ExecutionPolicy Bypass -File "Deploy-Application.ps1" -DeploymentType Uninstall -DeployMode Silent` |
-| **Detection Method** | MSI Product Code: `{GUID from deployment-info.json}` |
-| **Max Run Time** | 30–60 minutes |
-| **Estimated Install Time** | 5–15 minutes |
-
-> [!TIP]
-> Use **`-DeployMode NonInteractive`** for deployments to servers or `Task Sequence` steps. Use **`-DeployMode Silent`** for standard software center deployments.
+> **Chocolatey note**: When only `chocoId` resolves a version and no URI is available,
+> the installer must be manually uploaded to Azure Blob Storage first.
 
 ---
 
-## 📱 Configuring in Microsoft Intune (Win32 App)
+## 🔁 Revision (R2/R3) Logic
 
-### Step 1 — Prepare the `.intunewin` file
+If you re-package a version that already exists in Git:
 
-```powershell
-# Run IntuneWinAppUtil from your local machine (not from the CI runner)
-IntuneWinAppUtil.exe `
-    -c "\\fileserver\PSADTPackages\7-Zip\24.08.0" `
-    -s "Deploy-Application.ps1" `
-    -o "C:\IntuneOutput"
-# Output: Deploy-Application.intunewin
+```
+Apps/google/chrome/124.0.6367.82/       ← already exists (r1)
+                                           ↓ pipeline detects conflict
+Apps/google/chrome/124.0.6367.82-r2/   ← created automatically
 ```
 
-### Step 2 — Upload to Intune
+APPID becomes: `google_chrome_124.0.6367.82_en_auto_r2`
+`{{RELEASE_VERSION}}` becomes: `124.0.6367.82-r2`
 
-In the Microsoft Intune admin center:
-
-| Intune Field | Value |
-|-------------|-------|
-| **App type** | Windows app (Win32) |
-| **App package file** | `Deploy-Application.intunewin` |
-| **Install command** | `powershell.exe -ExecutionPolicy Bypass -File "Deploy-Application.ps1" -DeploymentType Install -DeployMode Silent` |
-| **Uninstall command** | `powershell.exe -ExecutionPolicy Bypass -File "Deploy-Application.ps1" -DeploymentType Uninstall -DeployMode Silent` |
-| **Install behavior** | System |
-| **Device restart behavior** | Determine behavior based on return codes |
-| **Detection rule** | MSI: Product code from `deployment-info.json` |
+The revision is detected by `Get-PSADTPackagePath` in `ConvertTo-PSADTFolderName.ps1`.
 
 ---
 
-## ⚙️ Your Configuration Points
+## 🔢 New PSADT Tokens
 
-### 1. Adding a new app — edit `apps.json`
+All tokens are injected into `Deploy-Application.ps1` from the template:
 
-```json
-{
-  "name":           "Notepad++",
-  "chocoId":        "notepadplusplus",
-  "vendor":         "Don Ho",
-  "evergreenApp":   "NotepadPlusPlus",
-  "evergreenFilter": { "Architecture": "x64" },
-  "neverGreenApp":  null,
-  "githubRepo":     null,
-  "installType":    "EXE",
-  "silentArgs":     "/S",
-  "uninstallArgs":  "/S",
-  "description":    "Notepad++ text editor"
-}
-```
-
-**For a GitHub-hosted app** (no Evergreen support), use `githubRepo` instead:
-
-```json
-{
-  "name":        "Pandoc",
-  "githubRepo":  "jgm/pandoc",
-  "installType": "MSI",
-  "silentArgs":  "/qn /norestart"
-}
-```
-
-### 2. Setting your branding — edit `Branding/branding.json`
-
-```json
-{
-  "orgName":      "Contoso IT",
-  "supportEmail": "helpdesk@contoso.com",
-  "helpdeskUrl":  "https://helpdesk.contoso.com",
-  "helpdeskPhone":"+1-800-000-0000",
-  "logoPath":     "Branding\\logo.png"
-}
-```
-
-Replace `Branding/logo.png` with your org logo (**200×55px PNG** works best).
-
-### 3. GitHub Secrets and Variables to configure
-
-Go to your repo → **Settings → Secrets and variables → Actions**:
-
-**Secrets:**
-
-| Name | What it's for | Required? |
-|------|--------------|-----------|
-| `AZURE_CLIENT_ID` | Entra ID App Registration Client ID (OIDC) | ✅ Enterprise path |
-| `AZURE_TENANT_ID` | Your Azure AD tenant ID | ✅ Enterprise path |
-| `AZURE_SUBSCRIPTION_ID` | Azure Subscription ID | ✅ Enterprise path |
-| `AZURE_BLOB_SAS_TOKEN` | SAS Token for Az Blob (alternative to OIDC) | Optional |
-| `AZURE_STORAGE_KEY` | Storage key (alternative to OIDC) | Optional |
-| `NETWORK_SHARE_USERNAME` | Service account for UNC share write access | If share requires auth |
-| `NETWORK_SHARE_PASSWORD` | Password for share service account | If share requires auth |
-| `CHOCO_API_KEY` | Chocolatey Community API key | For Choco publish path |
-
-**Variables (non-secret):**
-
-| Name | Example value | Purpose |
-|------|--------------|---------|
-| `PSADT_NETWORK_SHARE` | `\\fileserver\PSADTPackages` | UNC path for package deployment |
-| `AZURE_STORAGE_ACCOUNT` | `mycompanystorage` | Azure Storage Account name |
+| Token | Example Value | Description |
+|-------|--------------|-------------|
+| `{{APP_NAME}}` | `Google Chrome` | Display name |
+| `{{APP_VENDOR}}` | `Google LLC` | Publisher name |
+| `{{APP_VERSION}}` | `124.0.6367.82` | Resolved version |
+| `{{APP_ID}}` | `google_chrome_124.0.6367.82_en_auto_r1` | Full APPID |
+| `{{RELEASE_VERSION}}` | `124.0.6367.82` or `124.0.6367.82-r2` | With revision suffix |
+| `{{REVISION}}` | `r1` | Packaging revision |
+| `{{VENDOR_FOLDER}}` | `google` | Sanitized vendor name |
+| `{{APP_FOLDER}}` | `chrome` | Sanitized app name |
+| `{{VERSION_FOLDER}}` | `124.0.6367.82` | Numeric-only version |
+| `{{PRODUCT_CODE}}` | `{8237...-...}` | MSI ProductCode GUID |
+| `{{ORG_NAME}}` | `Acme Corp IT` | From branding.json |
+| `{{SUPPORT_EMAIL}}` | `it@acme.com` | From branding.json |
 
 ---
 
-## 🧪 How Testing Works
+## ⚙️ Station 1 — Version Detection
 
-Every time a PR is raised or a package is built, Pester tests run automatically **before** anything is deployed. If any test fails, the deployment is blocked.
+`Scripts/Get-AppVersions.ps1` runs for each app in `apps.json`:
 
-### What the tests check
+```
+Step 0: Check Git      → Does Apps/<vendor>/<app>/<version>/ already exist?
+                         YES  → mark AlreadyPackaged, will become R2 if re-run
+                         NO   → proceed to external version sources
 
-| Test | What it verifies |
-|------|----------------|
-| `apps.json schema` | Every app has required fields, no duplicate IDs, at least one data source |
-| `branding.json` | All required fields are filled in |
-| `Template completeness` | All 18 `{{TOKEN}}` placeholders exist in the blueprint |
-| `Package rendering` | Generated `Deploy-Application.ps1` has no unreplaced tokens |
-| `Manifest written` | `package-manifest.json` contains the correct version |
-| `Script syntax` | All PowerShell scripts parse without errors |
+Step 1: Evergreen      → Get-EvergreenApp (vendor CDN APIs)
+Step 2: NeverGreen     → Get-NeverGreenApp (web scraping)
+Step 3: GitHub Release → Get-GitHubRelease from bisanireddy/ChocolateyPackages
+Step 4: Chocolatey CLI → Get-ChocoVersion (version number only, no URI)
 
-**Run locally:**
-```powershell
-Install-Module Pester -MinimumVersion 5.0 -Force
-Invoke-Pester .\Tests\Pipeline.Tests.ps1 -Output Detailed
+Fallback: SKIPPED — no source found. Add to Azure Blob manually.
 ```
 
 ---
 
-## 🔁 The Complete Enterprise Cycle
+## ⚙️ Station 2 — Package Generation
+
+`Scripts/New-PSADTPackage.ps1` builds the PSADT folder structure:
+
+1. Calculates canonical path using `ConvertTo-PSADTFolderName.ps1`
+2. Detects revision (R1/R2/R3)
+3. Generates APPID with source, language, licensed, clinical flags
+4. Copies PSADT toolkit (`PSAppDeployToolkit` module)
+5. Injects org logo from `Branding/branding.json`
+6. Renders `Deploy-Application.ps1` from template (18+ token substitutions)
+7. Optionally downloads installer from Azure Blob (`Get-AzureBlobInstaller.ps1`)
+8. Introspects MSI metadata (`Get-MsiInformation` from ChocolateyPackages)
+9. Writes `package-manifest.json` with full metadata
+
+---
+
+## ⚙️ Station 3 — PR Branch Testing (validate-pr.yml)
+
+Called on every PR to `main`. Performs **real** install + uninstall:
 
 ```
-             Packaging Engineer          CI Automation (GitHub Actions)
-             ──────────────────          ──────────────────────────────
-
-STEP 1       Upload installer.zip
-             to Azure Blob Storage
-             .\Scripts\Publish-InstallerToBlob.ps1
-
-STEP 2       Add/update app in
-             apps.json + raise PR
-
-STEP 3                                  validate-pr.yml fires:
-                                        → Download installer.zip from Blob
-                                        → Build PSADT package locally
-                                        → Run all Pester tests
-                                        → Check zero unresolved tokens
-                                        → Post ✅/❌ comment on PR
-
-STEP 4       Review PR comment
-             ✅ Tests pass
-             Test in lab if needed
-             → Approve & merge to main
-
-STEP 5                                  build-and-deploy-enterprise.yml fires:
-                                        → Azure OIDC login
-                                        → Download installer.zip from Blob
-                                        → Build full branded PSADT package
-                                        → Deploy to \\server\PSADTPackages\App\Ver\
-                                        → Write deployment-info.json
-                                        → Create GitHub Release
-
-STEP 6       Open MEMCM/Intune
-             Copy values from:
-             deployment-info.json
-             → ContentSourcePath
-             → InstallProgram
-             → DetectionMethod
+1. Detect which apps changed in the PR
+2. Download installer from Azure Blob (if blob-sourced)
+3. Build full PSADT package (New-PSADTPackage.ps1)
+4. Run Pester structural tests
+5. REAL Install → Deploy-Application.ps1 -DeploymentType Install -DeployMode Silent
+6. 📸 2× Screenshots — post-install state
+7. Collect: ARP entries, new shortcuts, registry keys
+8. REAL Uninstall → Deploy-Application.ps1 -DeploymentType Uninstall -DeployMode Silent
+9. 📸 Screenshot — post-uninstall state
+10. Verify app is REMOVED from ARP
+11. Upload 6-screenshot bundle as GitHub Actions artifact
+12. Post detailed PR comment: results table + ARP table + shortcuts + registry
+13. Block merge if any test fails
+14. Human reviewer must APPROVE → then merge is allowed
 ```
 
 ---
 
-## 🛠️ Troubleshooting Quick Reference
+## ⚙️ Station 4 — Network Share Deploy (build-and-deploy-enterprise.yml)
 
-| What you see | Why it happens | How to fix |
-|-------------|---------------|-----------|
-| App shows `SKIPPED` in logs | None of the 3 sources returned a result | Run `Find-EvergreenApp -Name 'AppName'`; verify `githubRepo` is `owner/repo` |
-| Template has `{{TOKEN}}` remaining | A field in `apps.json` or `branding.json` is null | Check for missing/null fields; re-run `New-PSADTPackage.ps1 -Force` |
-| `Get-AzureBlobInstaller` fails | Blob path doesn't exist | Check path: `packages/<AppName>/<Version>/installer.zip` in the container |
-| Azure auth fails in CI | OIDC not configured | Set `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` secrets |
-| Cannot reach network share | Runner can't resolve UNC path | Check VPN/ExpressRoute between GitHub runner and your network; or use a self-hosted runner |
-| `Deploy-Application.ps1` not running silently | `-DeployMode` not set | Always include `-DeployMode Silent` or `-DeployMode NonInteractive` in MEMCM/Intune commands |
-| Intune detection rule not matching | ProductCode empty in manifest | MSI inspection failed — check if installer URL was reachable at build time |
-| CI fails on Pester tests | Something broke in apps.json or template | Run `Invoke-Pester .\Tests\ -Output Detailed` locally |
-| GitHub rate limit hit | Too many anonymous API calls | Set `GITHUB_API_KEY` secret |
-
----
-
-## 📁 How Packages Are Stored in Git
-
-Each app version lives in its own folder — this gives you a **complete audit history**:
+Triggered on merge to `main`:
 
 ```
-Apps/
-├── 7-Zip/
-│   ├── 24.07.0/        ← previous version (archived)
-│   └── 24.08.0/        ← current version (with Files/ containing installer)
-├── GoogleChrome/
-│   └── 124.0.6367.82/
-├── Pandoc/
-│   └── 3.6.2/
-└── VSCode/
-    └── 1.88.1/
+1. Azure OIDC login (no stored credentials)
+2. Download installer.zip from Azure Blob Storage
+3. Build full PSADT package (same as Station 2)
+4. Connect to UNC network share
+5. Deploy to \\server\PSADTPackages\<vendor>\<app>\<version>\
+6. Write deployment-info.json (MEMCM + Intune install commands)
+7. Create GitHub Release with share path and install commands
 ```
 
-> [!TIP]
-> To see what changed between two package versions:
-> ```powershell
-> git diff Apps/7-Zip/24.07.0/Deploy-Application.ps1 Apps/7-Zip/24.08.0/Deploy-Application.ps1
-> ```
+### Network Share Folder Layout
+
+```
+\\server\PSADTPackages\
+└── google\
+    └── chrome\
+        └── 124.0.6367.82\
+            ├── Deploy-Application.ps1
+            ├── package-manifest.json
+            ├── deployment-info.json       ← Copy values from here into MEMCM/Intune
+            ├── AppDeployToolkit\
+            │   └── AppDeployToolkitLogo.png
+            └── Files\
+                └── googlechrome.msi
+```
+
+### MEMCM / ConfigMgr Setup
+
+| Field | Value |
+|-------|-------|
+| Content Source | `\\server\PSADTPackages\google\chrome\124.0.6367.82` |
+| Install Program | `powershell.exe -ExecutionPolicy Bypass -File "Deploy-Application.ps1" -DeploymentType Install -DeployMode Silent` |
+| Uninstall Program | `... -DeploymentType Uninstall -DeployMode Silent` |
+| Detection Method | MSI ProductCode `{GUID from deployment-info.json}` |
+
+### Intune (Win32 App) Setup
+
+```
+1. IntuneWinAppUtil.exe -c \\server\PSADTPackages\google\chrome\124.0.6367.82 -s Deploy-Application.ps1 -o C:\output
+2. Upload Deploy-Application.intunewin
+3. Install command:   powershell.exe -ExecutionPolicy Bypass -File "Deploy-Application.ps1" -DeploymentType Install -DeployMode Silent
+4. Uninstall command: powershell.exe -ExecutionPolicy Bypass -File "Deploy-Application.ps1" -DeploymentType Uninstall -DeployMode Silent
+5. Detection:         MSI ProductCode from deployment-info.json
+```
 
 ---
 
-## 🧩 Which Utility Scripts Come From the ChocolateyPackages Repo?
+## 🔑 Required GitHub Secrets
 
-Three scripts were ported directly from [`bisanireddy/ChocolateyPackages`](https://github.com/bisanireddy/ChocolateyPackages/tree/master/scripts):
+| Secret | What it is |
+|--------|-----------|
+| `AZURE_CLIENT_ID` | App Registration client ID (for OIDC) |
+| `AZURE_TENANT_ID` | Azure AD tenant ID |
+| `AZURE_SUBSCRIPTION_ID` | Azure subscription ID |
+| `AZURE_STORAGE_ACCOUNT` | Storage account name |
+| `AZURE_BLOB_SAS_TOKEN` | SAS token (PR validation only) |
+| `NETWORK_SHARE_USERNAME` | Service account for `\\server\PSADTPackages` |
+| `NETWORK_SHARE_PASSWORD` | Password for above |
 
-| Script | What it does in this pipeline |
-|--------|-------------------------------|
-| `Get-MsiInformation.ps1` | Reads MSI database (ProductCode, Manufacturer, Version) via Windows COM |
-| `Get-GitHubRelease.ps1` | Fetches latest release info from any GitHub repo's API |
-| `Update-OnETagChanged.ps1` | Detects changes in static download URLs via HTTP ETag headers |
-
-They're loaded via `au_extensions.psm1` — a module wrapper that makes them available to all pipeline scripts with a single `Import-Module` call.
+**Repo Variable** (not a secret):
+- `PSADT_NETWORK_SHARE` = `\\fileserver\PSADTPackages`
 
 ---
 
-*Last updated: 2026-03-08 | Maintained by the IT Packaging Team*
+## 🔧 Script Quick Reference
 
+| Script | Run by | Purpose |
+|--------|--------|---------|
+| `Get-AppVersions.ps1` | CI nightly | Git-check → version detection (4 sources) |
+| `ConvertTo-PSADTFolderName.ps1` | Other scripts | Name sanitizer + APPID generator |
+| `New-PSADTPackage.ps1` | CI + engineer | Build PSADT package folder |
+| `Get-AzureBlobInstaller.ps1` | CI | Download installer.zip from Azure Blob |
+| `Publish-InstallerToBlob.ps1` | **Engineer** | Upload installer.zip to Azure Blob |
+| `Test-PSADTPackage.ps1` | CI PR | Real install + evidence capture |
+| `Invoke-ScreenCapture.ps1` | `Test-PSADTPackage.ps1` | Take PNG screenshots |
+| `Get-InstallEvidence.ps1` | `Test-PSADTPackage.ps1` | ARP + shortcut + registry query |
+| `Publish-ToNetworkShare.ps1` | CI main | Copy package to network share |
+| `Get-ChocoVersion.ps1` | `Get-AppVersions.ps1` | 4th version source (detect only) |
+| `au_extensions.psm1` | All scripts | Module exporting all utility functions |
+
+---
+
+## 🛠️ Troubleshooting
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| App shows `SKIPPED` in logs | No version source resolved | Add evergreenApp / githubRepo / chocoId |
+| Same version creates R2 unexpectedly | Base version already in Git | Expected behaviour — R2 = re-packaging of same version |
+| `APPID` contains wrong language | `language` field missing in apps.json | Add `"language": "en"` to the app entry |
+| Azure Blob download fails | Blob path doesn't exist | Upload with `Publish-InstallerToBlob.ps1` first |
+| PR test fails: ARP not found | Install exited non-zero | Check `InstallExitCode` in PR comment |
+| Network share inaccessible | Runner can't reach UNC path | Use self-hosted runner on internal network |
+| Unresolved `{{TOKEN}}` in script | Missing field in apps.json or branding.json | Check for null values in both files |
+
+---
+
+*Last updated: 2026-03-09 | Pipeline version: v3.0*

@@ -88,8 +88,28 @@ $revision       = $pathInfo.Revision          # 'r1' (first) or 'r2', 'r3' (re-p
 $versionFolder  = $pathInfo.VersionFolder     # numeric-only e.g. '24.8.0'
 $releaseVersion = if ($revision -eq 'r1') { $pathInfo.VersionFolder } else { "$($pathInfo.VersionFolder)-$revision" }
 
-# APPID: stable unique identifier → vendor-appname (e.g. 'igorpavlov-7-zip')
-$appId = Get-PSADTAppId -Vendor $AppInfo.Vendor -AppName $AppInfo.AppName
+# Determine source type: 'auto' if Evergreen/NeverGreen/GitHub/Choco; 'manual' if AzureBlob
+$sourceType = if ($AppInfo.PSObject.Properties['Source'] -and $AppInfo.Source -in @('AzureBlob','FILE','Committed')) {
+    'manual'
+} else {
+    'auto'
+}
+
+# Read optional fields from AppInfo (populated from apps.json)
+$language   = if ($AppInfo.PSObject.Properties['language'])   { $AppInfo.language }   else { 'en' }
+$isLicensed = if ($AppInfo.PSObject.Properties['isLicensed']) { [bool]$AppInfo.isLicensed } else { $false }
+$isClinical = if ($AppInfo.PSObject.Properties['isClinical']) { [bool]$AppInfo.isClinical } else { $false }
+
+# APPID: vendor_app_version_lang_source_revision[_licensed][_clinical]
+$appId = Get-PSADTAppId `
+    -Vendor      $AppInfo.Vendor `
+    -AppName     $AppInfo.AppName `
+    -Version     $AppInfo.Version `
+    -Language    $language `
+    -Source      $sourceType `
+    -Revision    $revision `
+    -IsLicensed  $isLicensed `
+    -IsClinical  $isClinical
 
 Write-Host "[New-PSADTPackage] ─────────────────────────────────────────" -ForegroundColor Cyan
 Write-Host "  App         : $($AppInfo.AppName)  v$($AppInfo.Version)" -ForegroundColor White
