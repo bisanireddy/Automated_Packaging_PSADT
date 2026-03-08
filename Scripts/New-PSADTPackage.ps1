@@ -54,6 +54,12 @@ param (
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Load ChocolateyPackages utility functions (Get-MsiInformation etc.)
+$auExtModule = Join-Path $PSScriptRoot 'au_extensions.psm1'
+if (Test-Path $auExtModule) {
+    Import-Module $auExtModule -Force
+}
+
 #region --- Load Branding ---
 if (-not (Test-Path $BrandingJsonPath)) { throw "branding.json not found: $BrandingJsonPath" }
 $branding = Get-Content $BrandingJsonPath -Raw | ConvertFrom-Json
@@ -117,14 +123,44 @@ $installerFileName = if ($AppInfo.URI -match '[^/\\]+\.(msi|exe|msix|msp)$') {
 }
 #endregion
 
+#region --- MSI Introspection via Get-MsiInformation (ChocolateyPackages) ---
+# For MSI installers: download to temp, extract ProductCode/Manufacturer/ProductVersion
+# This overrides catalog defaults with ground-truth metadata from the actual installer.
+$msiProductCode  = if ($AppInfo.PSObject.Properties.Name -contains 'ProductCode') { $AppInfo.ProductCode } else { '' }
+$enrichedVendor  = $AppInfo.Vendor
+$enrichedVersion = $AppInfo.Version
+
+if ($AppInfo.InstallType -eq 'MSI' -and $AppInfo.URI -and (Get-Command 'Get-MsiInformation' -ErrorAction SilentlyContinue)) {
+    try {
+        $tmpMsi = Join-Path $env:TEMP "$($AppInfo.AppName)_inspect.msi"
+        Write-Host "  [MSI Inspect] Downloading installer for metadata extraction..." -ForegroundColor Gray
+        Invoke-WebRequest -Uri $AppInfo.URI -OutFile $tmpMsi -UseBasicParsing -ErrorAction Stop
+
+        $msiInfo = Get-MsiInformation -Path $tmpMsi -ErrorAction Stop
+        if ($msiInfo) {
+            $msiProductCode  = $msiInfo.ProductCode
+            $enrichedVendor  = if ($msiInfo.Manufacturer) { $msiInfo.Manufacturer } else { $enrichedVendor }
+            $enrichedVersion = if ($msiInfo.ProductVersion) { $msiInfo.ProductVersion } else { $enrichedVersion }
+            Write-Host "  [MSI Inspect] ProductCode : $msiProductCode" -ForegroundColor Green
+            Write-Host "  [MSI Inspect] Manufacturer: $enrichedVendor" -ForegroundColor Green
+            Write-Host "  [MSI Inspect] Version     : $enrichedVersion" -ForegroundColor Green
+        }
+        Remove-Item $tmpMsi -Force -ErrorAction SilentlyContinue
+    }
+    catch {
+        Write-Warning "  [MSI Inspect] Get-MsiInformation failed (non-fatal): $_"
+    }
+}
+#endregion
+
 #region --- Render Deploy-Application.ps1 from Template ---
 if (-not (Test-Path $TemplatePath)) { throw "Template not found: $TemplatePath" }
 $templateContent = Get-Content $TemplatePath -Raw
 
 $tokenMap = @{
     'APP_NAME'        = $AppInfo.AppName
-    'APP_VERSION'     = $AppInfo.Version
-    'APP_VENDOR'      = $AppInfo.Vendor
+    'APP_VERSION'     = $enrichedVersion
+    'APP_VENDOR'      = $enrichedVendor
     'APP_ARCH'        = if ($AppInfo.PSObject.Properties.Name -contains 'Architecture') { $AppInfo.Architecture } else { 'x64' }
     'INSTALL_TYPE'    = $AppInfo.InstallType
     'INSTALLER_FILE'  = $installerFileName
@@ -132,6 +168,7 @@ $tokenMap = @{
     'UNINSTALL_ARGS'  = $AppInfo.UninstallArgs
     'INSTALLER_URI'   = $AppInfo.URI
     'INSTALLER_HASH'  = $AppInfo.SHA256
+    'PRODUCT_CODE'    = $msiProductCode
     'SCRIPT_DATE'     = (Get-Date -Format 'yyyy-MM-dd')
     'ORG_NAME'        = $branding.orgName
     'SUPPORT_EMAIL'   = $branding.supportEmail
@@ -155,8 +192,9 @@ Write-Host "  [Template] Rendered Deploy-Application.ps1" -ForegroundColor Green
 $manifest = [PSCustomObject]@{
     AppName       = $AppInfo.AppName
     ChocoId       = $AppInfo.ChocoId
-    Vendor        = $AppInfo.Vendor
-    Version       = $AppInfo.Version
+    Vendor        = $enrichedVendor
+    Version       = $enrichedVersion
+    ProductCode   = $msiProductCode
     InstallType   = $AppInfo.InstallType
     InstallerFile = $installerFileName
     InstallerUri  = $AppInfo.URI

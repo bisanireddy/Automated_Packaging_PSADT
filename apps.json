@@ -118,5 +118,31 @@
     "silentArgs": "/qn /norestart",
     "uninstallArgs": "/qn /norestart",
     "description": "PuTTY SSH and telnet client."
+  },
+  {
+    "name": "Pandoc",
+    "chocoId": "pandoc",
+    "vendor": "John MacFarlane",
+    "evergreenApp": null,
+    "evergreenFilter": null,
+    "neverGreenApp": null,
+    "githubRepo": "jgm/pandoc",
+    "installType": "MSI",
+    "silentArgs": "/qn /norestart",
+    "uninstallArgs": "/qn /norestart",
+    "description": "Universal document converter — resolves via GitHub Releases (Get-GitHubRelease)."
+  },
+  {
+    "name": "Greenshot",
+    "chocoId": "greenshot",
+    "vendor": "Greenshot",
+    "evergreenApp": null,
+    "evergreenFilter": null,
+    "neverGreenApp": null,
+    "githubRepo": "greenshot/greenshot",
+    "installType": "EXE",
+    "silentArgs": "/VERYSILENT /NORESTART",
+    "uninstallArgs": "/VERYSILENT /NORESTART",
+    "description": "Greenshot screenshot tool — resolves via GitHub Releases."
   }
 ]

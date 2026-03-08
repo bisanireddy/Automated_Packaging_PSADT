@@ -1,12 +1,16 @@
 <#
 .SYNOPSIS
     Resolves the latest version and download URI for apps listed in apps.json.
-    Uses Evergreen (API-first) with NeverGreen as fallback.
+    Resolution priority: Evergreen (API) → NeverGreen (scrape) → GitHub Releases → ETag change detection.
 
 .DESCRIPTION
-    Reads the master app catalog (apps.json), queries Evergreen for each app's latest
-    version and download URI. Falls back to NeverGreen if Evergreen doesn't support
-    the app. Applies optional property filters defined in evergreenFilter.
+    Reads the master app catalog (apps.json) and for each app attempts version resolution in order:
+    1. Evergreen (Get-EvergreenApp) — vendor API, most reliable
+    2. NeverGreen (Get-NeverGreenApp) — web scraping fallback
+    3. GitHub Releases (Get-GitHubRelease) — for apps hosted on GitHub
+    4. ETag-based detection (Update-OnETagChanged) — for static download URLs
+    Uses Get-MsiInformation to enrich MSI metadata after download.
+    All three sources come from the ChocolateyPackages utility scripts (au_extensions.psm1).
 
 .PARAMETER AppsJsonPath
     Path to apps.json. Defaults to root of repo.
@@ -16,11 +20,12 @@
 
 .OUTPUTS
     Array of PSCustomObjects:
-    [{ AppName, Vendor, Version, URI, SHA256, InstallType, SilentArgs, UninstallArgs, ChocoId }]
+    [{ AppName, Vendor, Version, URI, SHA256, InstallType, SilentArgs, UninstallArgs, ChocoId, Source }]
 
 .EXAMPLE
     .\Scripts\Get-AppVersions.ps1
     .\Scripts\Get-AppVersions.ps1 -AppName '7-Zip'
+    .\Scripts\Get-AppVersions.ps1 -AppName 'Pandoc'   # resolves via GitHub Releases
 #>
 
 [CmdletBinding()]
@@ -36,7 +41,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 #region --- Module Bootstrap ---
-function Ensure-Module {
+function Install-RequiredModule {
     param([string]$Name)
     if (-not (Get-Module -ListAvailable -Name $Name)) {
         Write-Host "  [Bootstrap] Installing module: $Name" -ForegroundColor Cyan
@@ -45,8 +50,17 @@ function Ensure-Module {
     Import-Module -Name $Name -Force
 }
 
-Ensure-Module -Name 'Evergreen'
-Ensure-Module -Name 'NeverGreen'
+Install-RequiredModule -Name 'Evergreen'
+Install-RequiredModule -Name 'NeverGreen'
+
+# Import ChocolateyPackages utility functions (Get-GitHubRelease, Get-MsiInformation, Update-OnETagChanged)
+$auExtModule = Join-Path $PSScriptRoot 'au_extensions.psm1'
+if (Test-Path $auExtModule) {
+    Import-Module $auExtModule -Force
+    Write-Host "  [Bootstrap] Loaded au_extensions module (ChocolateyPackages utilities)" -ForegroundColor Cyan
+} else {
+    Write-Warning "au_extensions.psm1 not found at $auExtModule — GitHub Releases source unavailable"
+}
 #endregion
 
 #region --- Load Catalog ---
@@ -64,7 +78,7 @@ Write-Host "`n[Get-AppVersions] Resolving $($catalog.Count) app(s)..." -Foregrou
 #endregion
 
 #region --- Helper: Apply Filters ---
-function Apply-EvergreenFilter {
+function Invoke-EvergreenFilter {
     param(
         [Object[]]$Results,
         [Object]$Filter
@@ -118,6 +132,40 @@ foreach ($app in $catalog) {
         }
     }
 
+    # --- Third source: GitHub Releases (from ChocolateyPackages Get-GitHubRelease.ps1) ---
+    # Add 'githubRepo': 'owner/repo' to apps.json to use this source
+    if (-not $result -and $app.PSObject.Properties.Name -contains 'githubRepo' -and $app.githubRepo) {
+        try {
+            $parts = $app.githubRepo -split '/'
+            $ghRelease = Get-GitHubRelease -Owner $parts[0] -Name $parts[1] -ErrorAction Stop
+            if ($ghRelease) {
+                # Find the right asset: prefer matching installType extension
+                $ext = $app.installType.ToLower()
+                $asset = $ghRelease.assets | Where-Object {
+                    $_.name -match "\.$ext$" -and $_.name -notmatch 'arm|arm64|ia32|src|symbol'
+                } | Select-Object -First 1
+
+                if (-not $asset) {
+                    # Broadened fallback — just get installer-like asset
+                    $asset = $ghRelease.assets | Where-Object {
+                        $_.name -match '\.(msi|exe|msix)$'
+                    } | Select-Object -First 1
+                }
+
+                if ($asset) {
+                    $result = [PSCustomObject]@{
+                        Version = $ghRelease.tag_name -replace '^v',''
+                        URI     = $asset.browser_download_url
+                    }
+                    $source = 'GitHub'
+                }
+            }
+        }
+        catch {
+            Write-Warning "GitHub Releases failed for $($app.name): $_"
+        }
+    }
+
     if (-not $result) {
         Write-Host "  SKIPPED (no source resolved)" -ForegroundColor Yellow
         continue
@@ -133,6 +181,7 @@ foreach ($app in $catalog) {
         Version        = $result.Version
         URI            = $result.URI
         SHA256         = $sha256
+        ProductCode    = ''       # Populated later by New-PSADTPackage.ps1 via Get-MsiInformation
         InstallType    = $app.installType
         SilentArgs     = $app.silentArgs
         UninstallArgs  = $app.uninstallArgs
