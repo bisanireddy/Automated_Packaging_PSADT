@@ -7,6 +7,9 @@ $funcs = @(
   'Get-GitHubRelease'
   'Get-MsiInformation'
   'Update-OnETagChanged'
+  'Get-ChocoVersion'        # 4th version source (detection only, no publishing)
+  'Get-InstallEvidence'     # ARP + shortcuts + registry evidence collector
+  'Invoke-ScreenCapture'    # Windows screenshot utility for PR evidence
 )
 
 $funcs | ForEach-Object {

@@ -4,13 +4,10 @@
     Resolution priority: Evergreen (API) → NeverGreen (scrape) → GitHub Releases → ETag change detection.
 
 .DESCRIPTION
-    Reads the master app catalog (apps.json) and for each app attempts version resolution in order:
-    1. Evergreen (Get-EvergreenApp) — vendor API, most reliable
-    2. NeverGreen (Get-NeverGreenApp) — web scraping fallback
-    3. GitHub Releases (Get-GitHubRelease) — for apps hosted on GitHub
-    4. ETag-based detection (Update-OnETagChanged) — for static download URLs
+    Resolution priority: Evergreen (API) → NeverGreen (scrape) → GitHub Releases → Chocolatey CLI.
     Uses Get-MsiInformation to enrich MSI metadata after download.
-    All three sources come from the ChocolateyPackages utility scripts (au_extensions.psm1).
+    Chocolatey is used for VERSION DETECTION ONLY — not for packaging or publishing.
+    All utility functions export from Scripts/au_extensions.psm1.
 
 .PARAMETER AppsJsonPath
     Path to apps.json. Defaults to root of repo.
@@ -105,7 +102,7 @@ foreach ($app in $catalog) {
     if ($app.evergreenApp) {
         try {
             $eg = Get-EvergreenApp -Name $app.evergreenApp -ErrorAction Stop
-            $eg = Apply-EvergreenFilter -Results $eg -Filter $app.evergreenFilter
+            $eg = Invoke-EvergreenFilter -Results $eg -Filter $app.evergreenFilter
             $eg = $eg | Sort-Object -Property Version -Descending | Select-Object -First 1
             if ($eg) {
                 $result = $eg
@@ -163,6 +160,28 @@ foreach ($app in $catalog) {
         }
         catch {
             Write-Warning "GitHub Releases failed for $($app.name): $_"
+        }
+    }
+
+    # --- Fourth source: Chocolatey CLI (version detection ONLY — no packaging) ---
+    # Requires 'chocoId' field in apps.json. Uses: choco search <id> --exact --limit-output
+    if (-not $result -and $app.PSObject.Properties.Name -contains 'chocoId' -and $app.chocoId) {
+        try {
+            if (Get-Command 'Get-ChocoVersion' -ErrorAction SilentlyContinue) {
+                $chocoResult = Get-ChocoVersion -AppId $app.chocoId -ErrorAction Stop
+                if ($chocoResult -and $chocoResult.Version) {
+                    # Chocolatey doesn't give direct download URLs; use evergreenApp URI override if available
+                    $result = [PSCustomObject]@{
+                        Version = $chocoResult.Version
+                        URI     = if ($app.PSObject.Properties['directDownloadUri']) { $app.directDownloadUri } else { '' }
+                    }
+                    $source = 'Chocolatey'
+                    Write-Verbose "  Choco version: $($chocoResult.Version) (no direct URI — package must use Azure Blob source)"
+                }
+            }
+        }
+        catch {
+            Write-Warning "Chocolatey version lookup failed for $($app.name): $_"
         }
     }
 

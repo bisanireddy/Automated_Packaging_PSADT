@@ -1,4 +1,4 @@
-name: 🧪 PR Validation — Download, Build & Test PSADT Package
+name: 🧪 PR Validation — Build, Install, Evidence Capture & Review Gate
 
 on:
   pull_request:
@@ -7,16 +7,26 @@ on:
     paths:
       - 'Apps/**'
       - 'apps.json'
-      - 'Templates/**'
       - 'Scripts/**'
+      - 'Templates/**'
+      - 'Branding/**'
 
 permissions:
   contents: read
   pull-requests: write
+  id-token: write   # OIDC for Azure
 
+# ─────────────────────────────────────────────────────────────────────────────
+# IMPORTANT: Branch protection must be configured on the 'main' branch:
+#   ✅ Require status checks: "test-package / ..."
+#   ✅ Require pull request reviews before merging  (minimum 1 approver)
+#   ✅ Dismiss stale reviews when new commits are pushed
+# ─────────────────────────────────────────────────────────────────────────────
 jobs:
+
+  # ── Job 1: Detect which apps changed in this PR ─────────────────────────────
   detect-apps:
-    name: 🔎 Detect Apps Changed in PR
+    name: 🔎 Detect Changed Apps
     runs-on: windows-latest
     outputs:
       changed_apps: ${{ steps.detect.outputs.apps }}
@@ -26,48 +36,47 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: 🔎 Detect changed App entries
+      - name: 🔎 Detect changed apps
         id: detect
         shell: pwsh
         run: |
-          # Get files changed in this PR
           $changedFiles = git diff --name-only origin/main...HEAD
           Write-Host "Changed files:`n$($changedFiles -join "`n")"
 
-          # If apps.json changed, validate all apps
           if ($changedFiles -contains 'apps.json') {
-            Write-Host "apps.json changed — validating all apps"
+            # apps.json changed — test all apps listed in catalog
             $catalog = Get-Content apps.json | ConvertFrom-Json
-            $apps = $catalog | ForEach-Object { [PSCustomObject]@{ AppName=$_.name; Version='latest'; FromBlob=$false } }
+            $apps = $catalog | ForEach-Object {
+              [PSCustomObject]@{
+                AppName  = $_.name
+                Version  = 'latest'
+                HasBlob  = ($null -ne $_.PSObject.Properties['azureBlobPath'])
+              }
+            }
           } else {
-            # Pick apps where Apps/<Name>/<Version>/ changed
             $apps = $changedFiles |
               Where-Object { $_ -match '^Apps/([^/]+)/([^/]+)/' } |
               ForEach-Object {
+                $blob = Test-Path "Apps/$($Matches[1])/$($Matches[2])/Files/blob-source.json"
                 [PSCustomObject]@{
-                  AppName  = $matches[1]
-                  Version  = $matches[2]
-                  FromBlob = $false
+                  AppName = $Matches[1]
+                  Version = $Matches[2]
+                  HasBlob = $blob
                 }
               } | Sort-Object AppName -Unique
           }
 
-          # Also check if any app has a blob-source.json — those need Azure download
-          foreach ($app in $apps) {
-            $blobMeta = "Apps/$($app.AppName)/$($app.Version)/Files/blob-source.json"
-            if (Test-Path $blobMeta) { $app.FromBlob = $true }
-          }
-
           $json = ($apps | ConvertTo-Json -Compress)
-          Write-Host "Apps to validate: $json"
+          Write-Host "Apps to test: $json"
           echo "apps=$json" >> $env:GITHUB_OUTPUT
 
-  validate-package:
-    name: 🧪 Validate — ${{ matrix.app.AppName }} ${{ matrix.app.Version }}
+  # ── Job 2: Build + Test each app (matrix) ───────────────────────────────────
+  test-package:
+    name: 🧪 Test — ${{ matrix.app.AppName }} ${{ matrix.app.Version }}
     needs: detect-apps
     if: needs.detect-apps.outputs.changed_apps != '[]' && needs.detect-apps.outputs.changed_apps != ''
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -77,155 +86,267 @@ jobs:
       - name: 📥 Checkout
         uses: actions/checkout@v4
 
-      - name: 🔧 Install Required PowerShell Modules
+      - name: 🔧 Install PowerShell Modules
         shell: pwsh
         run: |
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-          $modules = @('PSAppDeployToolkit', 'Az.Storage', 'Pester')
-          foreach ($module in $modules) {
-            if (-not (Get-Module -ListAvailable -Name $module)) {
-              Install-Module -Name $module -Scope CurrentUser -Force -AllowClobber
+          foreach ($m in @('PSAppDeployToolkit','Az.Storage','Pester','Evergreen','NeverGreen')) {
+            if (-not (Get-Module -ListAvailable -Name $m)) {
+              Install-Module -Name $m -Scope CurrentUser -Force -AllowClobber
             }
           }
 
-      - name: 🔑 Login to Azure
-        if: matrix.app.FromBlob == true
+      - name: 🔑 Azure Login (OIDC)
+        if: matrix.app.HasBlob == true
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: ☁️ Download Installer from Azure Blob Storage
-        if: matrix.app.FromBlob == true
+      # ── Step: Resolve app version + download URI ─────────────────────────────
+      - name: 🔍 Resolve App Version
+        id: resolve
         shell: pwsh
         env:
           AZURE_STORAGE_ACCOUNT: ${{ secrets.AZURE_STORAGE_ACCOUNT }}
-          AZURE_BLOB_SAS_TOKEN: ${{ secrets.AZURE_BLOB_SAS_TOKEN }}
+          AZURE_BLOB_SAS_TOKEN:  ${{ secrets.AZURE_BLOB_SAS_TOKEN }}
         run: |
-          Write-Host "Downloading installer from Azure Blob for ${{ matrix.app.AppName }} v${{ matrix.app.Version }} ..."
-          $installerPath = .\Scripts\Get-AzureBlobInstaller.ps1 `
-            -AppName '${{ matrix.app.AppName }}' `
-            -Version '${{ matrix.app.Version }}'
-          Write-Host "Installer downloaded: $installerPath"
-          echo "INSTALLER_PATH=$installerPath" >> $env:GITHUB_ENV
+          Import-Module .\Scripts\au_extensions.psm1 -Force
 
-      - name: 🔨 Generate PSADT Package Locally
-        shell: pwsh
-        run: |
-          # If from blob, app info comes from catalog + blob metadata
-          # If from Evergreen, resolve version first
-          $catalog = Get-Content apps.json | ConvertFrom-Json
-          $appEntry = $catalog | Where-Object { $_.name -eq '${{ matrix.app.AppName }}' }
+          $appName = '${{ matrix.app.AppName }}'
+          $version = '${{ matrix.app.Version }}'
 
-          if ('${{ matrix.app.Version }}' -ne 'latest') {
-            # Use the committed version
-            $packagePath = ".\Apps\${{ matrix.app.AppName }}\${{ matrix.app.Version }}"
-            if (-not (Test-Path "$packagePath\Deploy-Application.ps1")) {
-              # Need to generate — build app info from catalog + existing manifest or blob metadata
-              $appInfo = [PSCustomObject]@{
-                AppName       = '${{ matrix.app.AppName }}'
-                ChocoId       = $appEntry.chocoId
-                Vendor        = $appEntry.vendor
-                Version       = '${{ matrix.app.Version }}'
-                URI           = 'FILE'   # installer is already in Files/
-                SHA256        = ''
-                ProductCode   = ''
-                InstallType   = $appEntry.installType
-                SilentArgs    = $appEntry.silentArgs
-                UninstallArgs = $appEntry.uninstallArgs
-                Description   = $appEntry.description
-                Source        = 'AzureBlob'
-              }
-              $packagePath = .\Scripts\New-PSADTPackage.ps1 -AppInfo $appInfo -Force
+          # Try to load from existing committed manifest
+          $manifestPath = "Apps\$appName\$version\package-manifest.json"
+          if ($version -ne 'latest' -and (Test-Path $manifestPath)) {
+            $manifest = Get-Content $manifestPath | ConvertFrom-Json
+            $appInfo = [PSCustomObject]@{
+              AppName       = $manifest.AppName
+              ChocoId       = $manifest.ChocoId ?? ''
+              Vendor        = $manifest.Vendor
+              Version       = $manifest.Version
+              URI           = $manifest.InstallerURI ?? 'FILE'
+              SHA256        = $manifest.SHA256 ?? ''
+              ProductCode   = $manifest.ProductCode ?? ''
+              InstallType   = $manifest.InstallType
+              SilentArgs    = $manifest.SilentArgs
+              UninstallArgs = $manifest.UninstallArgs ?? ''
+              Description   = $manifest.Description ?? ''
+              Source        = $manifest.Source ?? 'Committed'
             }
           } else {
-            # Resolve latest from Evergreen/NeverGreen/GitHub
-            Import-Module .\Scripts\au_extensions.psm1 -Force
-            $appInfo = .\Scripts\Get-AppVersions.ps1 -AppName '${{ matrix.app.AppName }}'
-            $packagePath = .\Scripts\New-PSADTPackage.ps1 -AppInfo $appInfo[0]
+            # Fresh resolve from catalog
+            $appInfo = (.\Scripts\Get-AppVersions.ps1 -AppName $appName)[0]
           }
-          echo "PACKAGE_PATH=$packagePath" >> $env:GITHUB_ENV
 
-      - name: 🧪 Run Pester Tests
+          if (-not $appInfo) { throw "Could not resolve app info for: $appName" }
+
+          Write-Host "Resolved: $($appInfo.AppName) v$($appInfo.Version) [$($appInfo.Source)]"
+          $appInfo | ConvertTo-Json | Set-Content -Path "$env:TEMP\app-info.json"
+          echo "version=$($appInfo.Version)" >> $env:GITHUB_OUTPUT
+          echo "source=$($appInfo.Source)" >> $env:GITHUB_OUTPUT
+
+      # ── Step: Download installer from Azure Blob (if blob-sourced) ───────────
+      - name: ☁️ Download from Azure Blob Storage
+        if: matrix.app.HasBlob == true
+        shell: pwsh
+        env:
+          AZURE_STORAGE_ACCOUNT: ${{ secrets.AZURE_STORAGE_ACCOUNT }}
+        run: |
+          $appInfo = Get-Content "$env:TEMP\app-info.json" | ConvertFrom-Json
+          $installerPath = .\Scripts\Get-AzureBlobInstaller.ps1 `
+            -AppName $appInfo.AppName `
+            -Version $appInfo.Version
+          Write-Host "Blob installer ready: $installerPath"
+
+      # ── Step: Build full PSADT Package ───────────────────────────────────────
+      - name: 🔨 Build PSADT Package
+        id: build
+        shell: pwsh
+        run: |
+          $appInfo = Get-Content "$env:TEMP\app-info.json" | ConvertFrom-Json
+
+          # If URI is FILE (blob-sourced), skip download in New-PSADTPackage — installer already in Files/
+          $pkgPath = .\Scripts\New-PSADTPackage.ps1 -AppInfo $appInfo -Force
+          Write-Host "Package built: $pkgPath"
+          echo "pkg_path=$pkgPath" >> $env:GITHUB_OUTPUT
+
+      # ── Step: Structural Pester Tests (no install) ────────────────────────────
+      - name: 🧪 Structural Pester Tests
         shell: pwsh
         run: |
           $config = New-PesterConfiguration
-          $config.Run.Path = '.\Tests\'
+          $config.Run.Path  = '.\Tests\'
           $config.Output.Verbosity = 'Detailed'
           $config.TestResult.Enabled = $true
-          $config.TestResult.OutputPath = 'test-results.xml'
+          $config.TestResult.OutputPath = 'pester-results.xml'
           $config.TestResult.OutputFormat = 'NUnitXml'
-
-          $result = Invoke-Pester -Configuration $config -PassThru
-          if ($result.FailedCount -gt 0) {
-            throw "❌ $($result.FailedCount) Pester test(s) failed — blocking merge."
+          $r = Invoke-Pester -Configuration $config -PassThru
+          if ($r.FailedCount -gt 0) {
+            throw "❌ $($r.FailedCount) Pester test(s) failed."
           }
-          Write-Host "✅ All $($result.PassedCount) tests passed."
 
-      - name: 🔍 Validate No Unresolved Tokens in Rendered Script
+      # ── Step: REAL Install + Evidence Capture ────────────────────────────────
+      - name: 📦 PSADT Install + Evidence Capture
+        id: install_test
         shell: pwsh
         run: |
-          $packagePath   = $env:PACKAGE_PATH
-          $deployScript  = Join-Path $packagePath 'Deploy-Application.ps1'
+          $appInfo  = Get-Content "$env:TEMP\app-info.json" | ConvertFrom-Json
+          $pkgPath  = '${{ steps.build.outputs.pkg_path }}'
+          $testOut  = Join-Path $pkgPath 'TestResults'
 
-          if (-not (Test-Path $deployScript)) {
-            throw "Deploy-Application.ps1 not found at: $deployScript"
+          Write-Host "`n🚀 Starting PSADT install test for $($appInfo.AppName) v$($appInfo.Version)..."
+          $result = .\Scripts\Test-PSADTPackage.ps1 `
+            -PackagePath $pkgPath `
+            -AppInfo $appInfo `
+            -OutputPath $testOut
+
+          # Surface the result for later steps
+          $result | ConvertTo-Json -Depth 10 | Set-Content "$env:TEMP\test-result.json"
+          echo "passed=$($result.Passed)" >> $env:GITHUB_OUTPUT
+          echo "install_exit=$($result.InstallExitCode)" >> $env:GITHUB_OUTPUT
+          echo "uninstall_exit=$($result.UninstallExitCode)" >> $env:GITHUB_OUTPUT
+          echo "arp_found=$($result.AppFoundInARP)" >> $env:GITHUB_OUTPUT
+          echo "arp_removed=$($result.AppRemovedAfterUninstall)" >> $env:GITHUB_OUTPUT
+          echo "test_out=$testOut" >> $env:GITHUB_OUTPUT
+
+          if (-not $result.Passed) {
+            Write-Warning "PSADT test FAILED — see PR comment for details"
+            # Don't throw yet — let comment step post the failure info first
           }
 
-          $content  = Get-Content $deployScript -Raw
-          $leftOver = [regex]::Matches($content, '\{\{[A-Z_]+\}\}')
-          if ($leftOver.Count -gt 0) {
-            $tokens = $leftOver.Value -join ', '
-            throw "❌ Unresolved tokens found in Deploy-Application.ps1: $tokens"
-          }
-          Write-Host "✅ No unresolved tokens in Deploy-Application.ps1"
-
-      - name: 📋 Validate package-manifest.json
-        shell: pwsh
-        run: |
-          $manifestPath = Join-Path $env:PACKAGE_PATH 'package-manifest.json'
-          if (-not (Test-Path $manifestPath)) {
-            throw "package-manifest.json is missing!"
-          }
-          $manifest = Get-Content $manifestPath | ConvertFrom-Json
-          if (-not $manifest.Version) { throw "manifest.Version is empty" }
-          if (-not $manifest.AppName) { throw "manifest.AppName is empty" }
-          Write-Host "✅ Manifest valid: $($manifest.AppName) v$($manifest.Version)"
-
-      - name: 📊 Upload Test Results
+      # ── Step: Upload all test artifacts ──────────────────────────────────────
+      - name: 📤 Upload Test Evidence Artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-${{ matrix.app.AppName }}-${{ github.run_number }}
-          path: test-results.xml
+          name: psadt-test-evidence-${{ matrix.app.AppName }}-${{ github.run_number }}
+          path: |
+            ${{ steps.install_test.outputs.test_out }}/**
+            pester-results.xml
+          if-no-files-found: warn
           retention-days: 30
 
-      - name: 💬 Post PR Comment with Validation Result
+      # ── Step: Post detailed PR comment with screenshots + evidence tables ─────
+      - name: 💬 Post PR Evidence Comment
         if: always()
         uses: actions/github-script@v7
         with:
           script: |
+            const fs     = require('fs');
+            const os     = require('os');
             const appName    = '${{ matrix.app.AppName }}';
-            const version    = '${{ matrix.app.Version }}';
-            const jobStatus  = '${{ job.status }}';
-            const icon       = jobStatus === 'success' ? '✅' : '❌';
-            const body = `## ${icon} Package Validation: \`${appName}\` ${version}
+            const version    = '${{ steps.resolve.outputs.version }}';
+            const source     = '${{ steps.resolve.outputs.source }}';
+            const passed     = '${{ steps.install_test.outputs.passed }}' === 'True';
+            const installExit= '${{ steps.install_test.outputs.install_exit }}';
+            const uninstExit = '${{ steps.install_test.outputs.uninstall_exit }}';
+            const arpFound   = '${{ steps.install_test.outputs.arp_found }}' === 'True';
+            const arpRemoved = '${{ steps.install_test.outputs.arp_removed }}' === 'True';
+            const runId      = '${{ github.run_id }}';
+            const runNum     = '${{ github.run_number }}';
+            const icon       = passed ? '✅' : '❌';
+            const artifactUrl= `https://github.com/${{ github.repository }}/actions/runs/${runId}`;
+
+            // Parse detailed test result JSON
+            let arpTable      = '_Not available_';
+            let shortcutTable = '_Not available_';
+            let regTable      = '_Not available_';
+            try {
+              const testResultPath = `${process.env.TEMP || os.tmpdir()}/test-result.json`;
+              const raw = fs.readFileSync(testResultPath, 'utf8');
+              const r   = JSON.parse(raw);
+
+              if (r.ARPEntriesInstalled && r.ARPEntriesInstalled.length > 0) {
+                const rows = r.ARPEntriesInstalled.map(e =>
+                  `| ${e.DisplayName} | ${e.DisplayVersion} | ${e.Publisher} | ${e.InstallDate} | \`${e.ProductCode}\` |`
+                ).join('\n');
+                arpTable = `| DisplayName | Version | Publisher | InstallDate | ProductCode |\n|------------|---------|-----------|-------------|-------------|\n${rows}`;
+              } else {
+                arpTable = '⚠️ App not found in Add/Remove Programs after install';
+              }
+
+              if (r.ShortcutsFound && r.ShortcutsFound.length > 0) {
+                const rows = r.ShortcutsFound.map(s =>
+                  `| ${s.Name} | \`${s.Path}\` | \`${s.Target}\` |`
+                ).join('\n');
+                shortcutTable = `| Shortcut Name | Path | Target |\n|--------------|------|--------|\n${rows}`;
+              } else {
+                shortcutTable = '_No new shortcuts detected_';
+              }
+
+              if (r.RegistryKeys && r.RegistryKeys.length > 0) {
+                const rows = r.RegistryKeys.map(k =>
+                  `| \`${k.RegistryPath}\` | ${k.Name} | ${k.Value} |`
+                ).join('\n');
+                regTable = `| Path | Name | Value |\n|------|------|-------|\n${rows}`;
+              } else {
+                regTable = '_No app-specific registry keys detected_';
+              }
+            } catch(e) {
+              console.log('Could not parse test-result.json:', e.message);
+            }
+
+            const body = `## ${icon} PSADT Package Test Report: \`${appName}\` v\`${version}\`
+
+            > **Source**: ${source} | **Run**: [#${runNum}](${artifactUrl}) | **Tested by**: CI (windows-latest)
+
+            ---
+
+            ### 📊 Test Results
 
             | Check | Result |
             |-------|--------|
-            | Pester Tests | ${jobStatus === 'success' ? '✅ Passed' : '❌ Failed'} |
-            | Token Rendering | ${jobStatus === 'success' ? '✅ No unresolved tokens' : '❌ Check logs'} |
-            | Manifest | ${jobStatus === 'success' ? '✅ Valid' : '❌ Check logs'} |
+            | ✅ Pester structural tests | ${passed ? '✅ Passed' : '❌ Failed — see logs'} |
+            | 📦 PSADT Install (exit code) | ${installExit === '0' || installExit === '3010' ? `✅ ${installExit}` : `❌ Exit: ${installExit}`} |
+            | 🔍 App found in ARP after install | ${arpFound ? '✅ Yes' : '⚠️ Not detected'} |
+            | 🗑️ PSADT Uninstall (exit code) | ${uninstExit === '0' || uninstExit === '3010' ? `✅ ${uninstExit}` : `❌ Exit: ${uninstExit}`} |
+            | 🧹 App removed from ARP after uninstall | ${arpRemoved ? '✅ Yes' : '⚠️ Still present'} |
 
-            ${jobStatus === 'success'
-              ? '**This package is ready to merge. On merge, the full PSADT package will be built and deployed to the network share.**'
-              : '**Fix the issues above before merging.**'}
+            ---
+
+            ### 📋 Add/Remove Programs (ARP) Evidence
+
+            ${arpTable}
+
+            ---
+
+            ### 🗂️ Shortcuts Created
+
+            ${shortcutTable}
+
+            ---
+
+            ### 🗝️ Registry Keys
+
+            ${regTable}
+
+            ---
+
+            ### 📸 Screenshots
+
+            Full screenshots (pre-install, post-install ×2, ARP panel, pre-uninstall, post-uninstall) are available in the [test artifacts](${artifactUrl}).
+
+            **Artifact name**: \`psadt-test-evidence-${appName}-${runNum}\`
+
+            ---
+
+            ${passed
+              ? '### ✅ Ready to Merge\n\nAll tests passed. A designated reviewer must approve this PR before it can be merged to `main`.\nOn merge, the CI will build the final PSADT package and deploy to the network share.'
+              : '### ❌ Action Required\n\nOne or more tests failed. Fix the issues and push a new commit to re-trigger this check.'}
             `;
 
-            github.rest.issues.createComment({
+            await github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              body: body
+              body: body.replace(/^            /gm, '')   // strip leading spaces from multiline template
             });
+
+      # ── Step: Fail the workflow if the test did not pass ─────────────────────
+      - name: 🚫 Fail Job if Test Failed
+        if: steps.install_test.outputs.passed != 'True'
+        shell: pwsh
+        run: |
+          throw "PSADT test failed for ${{ matrix.app.AppName }}. See PR comment for details."
