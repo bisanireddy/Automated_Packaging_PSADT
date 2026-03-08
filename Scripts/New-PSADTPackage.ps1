@@ -4,14 +4,17 @@
 
 .DESCRIPTION
     Takes app metadata (output from Get-AppVersions.ps1) and:
-    1. Creates the versioned folder: Apps/<AppName>/<Version>/
+    1. Calculates canonical folder path: Apps/<vendor>/<appname>/<version>/
+       - All lowercase, special chars stripped, corp suffixes removed
+       - If the same version already exists, creates an R2/R3 revision
     2. Copies PSADT toolkit infrastructure
-    3. Renders Deploy-Application.ps1 from template with all placeholders filled
-    4. Injects org branding from Branding/branding.json
+    3. Renders Deploy-Application.ps1 from template with all placeholders
+    4. Injects org branding (logo, org name, support contact)
+    5. Sets APPID and RELEASE_VERSION tokens in the rendered script
 
 .PARAMETER AppInfo
-    PSCustomObject from Get-AppVersions.ps1 with: AppName, Vendor, Version, URI, SHA256,
-    InstallType, SilentArgs, UninstallArgs, ChocoId, Description
+    PSCustomObject from Get-AppVersions.ps1 with: AppName, Vendor, Version, URI,
+    SHA256, InstallType, SilentArgs, UninstallArgs, Description, Source
 
 .PARAMETER BrandingJsonPath
     Path to Branding/branding.json
@@ -23,7 +26,7 @@
     Root path for Apps/ folder. Defaults to repo root Apps/
 
 .PARAMETER Force
-    Overwrite existing package version folder.
+    Overwrite existing package version folder (including revision).
 
 .OUTPUTS
     Returns the path to the generated package folder.
@@ -54,128 +57,161 @@ param (
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Load ChocolateyPackages utility functions (Get-MsiInformation etc.)
+#region ── Bootstrap utilities ──────────────────────────────────────────────────
 $auExtModule = Join-Path $PSScriptRoot 'au_extensions.psm1'
-if (Test-Path $auExtModule) {
-    Import-Module $auExtModule -Force
-}
+if (Test-Path $auExtModule) { Import-Module $auExtModule -Force }
 
-#region --- Load Branding ---
+# Load folder-name sanitization + path builder
+. (Join-Path $PSScriptRoot 'ConvertTo-PSADTFolderName.ps1')
+#endregion
+
+#region ── Load Branding ─────────────────────────────────────────────────────────
 if (-not (Test-Path $BrandingJsonPath)) { throw "branding.json not found: $BrandingJsonPath" }
 $branding = Get-Content $BrandingJsonPath -Raw | ConvertFrom-Json
 #endregion
 
-#region --- Prepare Target Directory ---
-$safeVersion = $AppInfo.Version -replace '[/\\:*?"<>|]', '_'
-$packageDir   = Join-Path $AppsRootPath "$($AppInfo.AppName)\$safeVersion"
+#region ── Canonical Path Resolution (vendor/app/version) ───────────────────────
+#
+# Folder convention:
+#   Apps/<vendorfolder>/<appfolder>/<versionfolder>/
+#   ├─ All lowercase
+#   ├─ vendor: corp suffixes stripped (LLC, Corp, Inc, Ltd...), no spaces/special chars
+#   ├─ app:    no special chars, no spaces, no version strings
+#   ├─ version: numeric only, max 4 segments (e.g. 24.8.0, 1.2.3.4)
+#   └─ revision: if same version already exists → <version>-r2, <version>-r3, ...
+#
+$pathInfo   = Get-PSADTPackagePath -Vendor $AppInfo.Vendor -AppName $AppInfo.AppName `
+                                    -Version $AppInfo.Version -AppsRoot $AppsRootPath
+
+$packageDir     = $pathInfo.PackagePath
+$revision       = $pathInfo.Revision          # 'r1' (first) or 'r2', 'r3' (re-packagings)
+$versionFolder  = $pathInfo.VersionFolder     # numeric-only e.g. '24.8.0'
+$releaseVersion = if ($revision -eq 'r1') { $pathInfo.VersionFolder } else { "$($pathInfo.VersionFolder)-$revision" }
+
+# APPID: stable unique identifier → vendor-appname (e.g. 'igorpavlov-7-zip')
+$appId = Get-PSADTAppId -Vendor $AppInfo.Vendor -AppName $AppInfo.AppName
+
+Write-Host "[New-PSADTPackage] ─────────────────────────────────────────" -ForegroundColor Cyan
+Write-Host "  App         : $($AppInfo.AppName)  v$($AppInfo.Version)" -ForegroundColor White
+Write-Host "  APPID       : $appId"                                      -ForegroundColor White
+Write-Host "  Folder path : $packageDir"                                 -ForegroundColor White
+Write-Host "  Revision    : $revision (release: $releaseVersion)"        -ForegroundColor White
+if ($pathInfo.AlreadyExists) {
+    Write-Host "  ⚠️  Same version already exists — packaging as $revision" -ForegroundColor Yellow
+}
 
 if (Test-Path $packageDir) {
     if ($Force) {
-        Write-Warning "Force flag set — removing existing: $packageDir"
+        Write-Warning "Force flag — removing existing: $packageDir"
         Remove-Item $packageDir -Recurse -Force
     } else {
         Write-Host "[New-PSADTPackage] Package already exists: $packageDir (use -Force to overwrite)" -ForegroundColor Yellow
         return $packageDir
     }
 }
+#endregion
 
-Write-Host "[New-PSADTPackage] Generating package for $($AppInfo.AppName) v$($AppInfo.Version)..." -ForegroundColor Cyan
-
-# Create PSADT standard folder structure
-$null = New-Item -Path "$packageDir\Files"       -ItemType Directory -Force
-$null = New-Item -Path "$packageDir\SupportFiles" -ItemType Directory -Force
+#region ── Create PSADT Standard Folder Structure ────────────────────────────────
+$null = New-Item -Path "$packageDir\Files"          -ItemType Directory -Force
+$null = New-Item -Path "$packageDir\SupportFiles"   -ItemType Directory -Force
 $null = New-Item -Path "$packageDir\AppDeployToolkit" -ItemType Directory -Force
 #endregion
 
-#region --- Install PSAppDeployToolkit if needed, copy toolkit files ---
+#region ── Install PSAppDeployToolkit and Copy Toolkit Files ─────────────────────
 function Get-PSADTToolkitPath {
-    $module = Get-Module -ListAvailable -Name 'PSAppDeployToolkit' | Sort-Object Version -Descending | Select-Object -First 1
+    $module = Get-Module -ListAvailable -Name 'PSAppDeployToolkit' |
+        Sort-Object Version -Descending | Select-Object -First 1
     if (-not $module) {
-        Write-Host "  [Bootstrap] Installing PSAppDeployToolkit module..." -ForegroundColor Cyan
-        Install-Module -Name 'PSAppDeployToolkit' -Scope CurrentUser -Force -AllowClobber -Repository PSGallery
-        $module = Get-Module -ListAvailable -Name 'PSAppDeployToolkit' | Sort-Object Version -Descending | Select-Object -First 1
+        Write-Host "  [Bootstrap] Installing PSAppDeployToolkit..." -ForegroundColor Cyan
+        Install-Module -Name 'PSAppDeployToolkit' -Scope CurrentUser -Force -AllowClobber
+        $module = Get-Module -ListAvailable -Name 'PSAppDeployToolkit' |
+            Sort-Object Version -Descending | Select-Object -First 1
     }
     return $module.ModuleBase
 }
 
-$toolkitBase = Get-PSADTToolkitPath
-
-# Copy AppDeployToolkit support assets (images, icons, config)
+$toolkitBase   = Get-PSADTToolkitPath
 $toolkitAssets = Join-Path $toolkitBase 'AppDeployToolkit'
 if (Test-Path $toolkitAssets) {
     Copy-Item -Path "$toolkitAssets\*" -Destination "$packageDir\AppDeployToolkit\" -Recurse -Force
 }
 
-# Overwrite logo if branding logo exists
+# Inject org logo
 $logoSource = Join-Path (Split-Path $PSScriptRoot -Parent) $branding.logoPath
 if (Test-Path $logoSource) {
-    $logoDest = Join-Path "$packageDir\AppDeployToolkit" 'AppDeployToolkitLogo.png'
-    Copy-Item -Path $logoSource -Destination $logoDest -Force
-    Write-Host "  [Branding] Injected org logo." -ForegroundColor Green
+    Copy-Item -Path $logoSource -Destination (Join-Path "$packageDir\AppDeployToolkit" 'AppDeployToolkitLogo.png') -Force
+    Write-Host "  [Branding] Org logo injected." -ForegroundColor Green
 }
 #endregion
 
-#region --- Determine installer filename from URI ---
+#region ── Determine Installer Filename ──────────────────────────────────────────
 $installerFileName = if ($AppInfo.URI -match '[^/\\]+\.(msi|exe|msix|msp)$') {
-    $matches[0]
+    $Matches[0]
 } else {
-    "$($AppInfo.AppName)_$($AppInfo.Version).$($AppInfo.InstallType.ToLower())"
+    "$($pathInfo.AppFolder)_$versionFolder.$($AppInfo.InstallType.ToLower())"
 }
 #endregion
 
-#region --- MSI Introspection via Get-MsiInformation (ChocolateyPackages) ---
-# For MSI installers: download to temp, extract ProductCode/Manufacturer/ProductVersion
-# This overrides catalog defaults with ground-truth metadata from the actual installer.
+#region ── MSI Introspection via Get-MsiInformation ──────────────────────────────
 $msiProductCode  = if ($AppInfo.PSObject.Properties.Name -contains 'ProductCode') { $AppInfo.ProductCode } else { '' }
 $enrichedVendor  = $AppInfo.Vendor
 $enrichedVersion = $AppInfo.Version
 
-if ($AppInfo.InstallType -eq 'MSI' -and $AppInfo.URI -and (Get-Command 'Get-MsiInformation' -ErrorAction SilentlyContinue)) {
+if ($AppInfo.InstallType -eq 'MSI' -and $AppInfo.URI -and $AppInfo.URI -ne 'FILE' -and
+    (Get-Command 'Get-MsiInformation' -ErrorAction SilentlyContinue)) {
     try {
-        $tmpMsi = Join-Path $env:TEMP "$($AppInfo.AppName)_inspect.msi"
-        Write-Host "  [MSI Inspect] Downloading installer for metadata extraction..." -ForegroundColor Gray
+        $tmpMsi = Join-Path $env:TEMP "$($pathInfo.AppFolder)_inspect.msi"
+        Write-Host "  [MSI Inspect] Downloading for metadata extraction..." -ForegroundColor Gray
         Invoke-WebRequest -Uri $AppInfo.URI -OutFile $tmpMsi -UseBasicParsing -ErrorAction Stop
 
         $msiInfo = Get-MsiInformation -Path $tmpMsi -ErrorAction Stop
         if ($msiInfo) {
-            $msiProductCode  = $msiInfo.ProductCode
-            $enrichedVendor  = if ($msiInfo.Manufacturer) { $msiInfo.Manufacturer } else { $enrichedVendor }
-            $enrichedVersion = if ($msiInfo.ProductVersion) { $msiInfo.ProductVersion } else { $enrichedVersion }
+            if ($msiInfo.ProductCode) { $msiProductCode  = $msiInfo.ProductCode }
+            if ($msiInfo.Manufacturer){ $enrichedVendor  = $msiInfo.Manufacturer }
+            if ($msiInfo.ProductVersion){ $enrichedVersion = $msiInfo.ProductVersion }
             Write-Host "  [MSI Inspect] ProductCode : $msiProductCode" -ForegroundColor Green
             Write-Host "  [MSI Inspect] Manufacturer: $enrichedVendor" -ForegroundColor Green
-            Write-Host "  [MSI Inspect] Version     : $enrichedVersion" -ForegroundColor Green
         }
         Remove-Item $tmpMsi -Force -ErrorAction SilentlyContinue
     }
     catch {
-        Write-Warning "  [MSI Inspect] Get-MsiInformation failed (non-fatal): $_"
+        Write-Warning "  [MSI Inspect] Non-fatal: $_"
     }
 }
+# Re-calculate AppId with enriched vendor (may have changed after MSI inspect)
+$appId = Get-PSADTAppId -Vendor $enrichedVendor -AppName $AppInfo.AppName
 #endregion
 
-#region --- Render Deploy-Application.ps1 from Template ---
+#region ── Render Deploy-Application.ps1 from Template ───────────────────────────
 if (-not (Test-Path $TemplatePath)) { throw "Template not found: $TemplatePath" }
 $templateContent = Get-Content $TemplatePath -Raw
 
 $tokenMap = @{
-    'APP_NAME'        = $AppInfo.AppName
-    'APP_VERSION'     = $enrichedVersion
-    'APP_VENDOR'      = $enrichedVendor
-    'APP_ARCH'        = if ($AppInfo.PSObject.Properties.Name -contains 'Architecture') { $AppInfo.Architecture } else { 'x64' }
-    'INSTALL_TYPE'    = $AppInfo.InstallType
-    'INSTALLER_FILE'  = $installerFileName
-    'SILENT_ARGS'     = $AppInfo.SilentArgs
-    'UNINSTALL_ARGS'  = $AppInfo.UninstallArgs
-    'INSTALLER_URI'   = $AppInfo.URI
-    'INSTALLER_HASH'  = $AppInfo.SHA256
-    'PRODUCT_CODE'    = $msiProductCode
-    'SCRIPT_DATE'     = (Get-Date -Format 'yyyy-MM-dd')
-    'ORG_NAME'        = $branding.orgName
-    'SUPPORT_EMAIL'   = $branding.supportEmail
-    'HELPDESK_URL'    = $branding.helpdeskUrl
-    'HELPDESK_PHONE'  = $branding.helpdeskPhone
-    'BANNER_TITLE'    = $branding.bannerTitle
-    'FOOTER_TEXT'     = $branding.footerText
+    'APP_NAME'         = $AppInfo.AppName
+    'APP_VERSION'      = $enrichedVersion
+    'APP_VENDOR'       = $enrichedVendor
+    'APP_ARCH'         = if ($AppInfo.PSObject.Properties.Name -contains 'Architecture') { $AppInfo.Architecture } else { 'x64' }
+    'INSTALL_TYPE'     = $AppInfo.InstallType
+    'INSTALLER_FILE'   = $installerFileName
+    'SILENT_ARGS'      = $AppInfo.SilentArgs
+    'UNINSTALL_ARGS'   = $AppInfo.UninstallArgs
+    'INSTALLER_URI'    = $AppInfo.URI
+    'INSTALLER_HASH'   = $AppInfo.SHA256
+    'PRODUCT_CODE'     = $msiProductCode
+    'SCRIPT_DATE'      = (Get-Date -Format 'yyyy-MM-dd')
+    'ORG_NAME'         = $branding.orgName
+    'SUPPORT_EMAIL'    = $branding.supportEmail
+    'HELPDESK_URL'     = $branding.helpdeskUrl
+    'HELPDESK_PHONE'   = $branding.helpdeskPhone
+    'BANNER_TITLE'     = $branding.bannerTitle
+    'FOOTER_TEXT'      = $branding.footerText
+    # ── NEW tokens ──────────────────────────────────────────────────────────────
+    'APP_ID'           = $appId                   # e.g. 'igorpavlov-7-zip'
+    'RELEASE_VERSION'  = $releaseVersion           # e.g. '24.8.0' or '24.8.0-r2'
+    'VENDOR_FOLDER'    = $pathInfo.VendorFolder    # e.g. 'igorpavlov'
+    'APP_FOLDER'       = $pathInfo.AppFolder       # e.g. '7-zip'
+    'VERSION_FOLDER'   = $versionFolder            # e.g. '24.8.0'
+    'REVISION'         = $revision                 # e.g. 'r1' or 'r2'
 }
 
 $rendered = $templateContent
@@ -185,30 +221,38 @@ foreach ($token in $tokenMap.GetEnumerator()) {
 
 $deployScript = Join-Path $packageDir 'Deploy-Application.ps1'
 Set-Content -Path $deployScript -Value $rendered -Encoding UTF8
-Write-Host "  [Template] Rendered Deploy-Application.ps1" -ForegroundColor Green
+Write-Host "  [Template] Deploy-Application.ps1 rendered." -ForegroundColor Green
 #endregion
 
-#region --- Write app-config.json per-version manifest ---
+#region ── Write package-manifest.json ───────────────────────────────────────────
 $manifest = [PSCustomObject]@{
-    AppName       = $AppInfo.AppName
-    ChocoId       = $AppInfo.ChocoId
-    Vendor        = $enrichedVendor
-    Version       = $enrichedVersion
-    ProductCode   = $msiProductCode
-    InstallType   = $AppInfo.InstallType
-    InstallerFile = $installerFileName
-    InstallerUri  = $AppInfo.URI
-    SHA256        = $AppInfo.SHA256
-    SilentArgs    = $AppInfo.SilentArgs
-    UninstallArgs = $AppInfo.UninstallArgs
-    Description   = $AppInfo.Description
-    GeneratedOn   = (Get-Date -Format 'o')
-    Source        = $AppInfo.Source
+    AppName        = $AppInfo.AppName
+    AppId          = $appId
+    Vendor         = $enrichedVendor
+    Version        = $enrichedVersion
+    ReleaseVersion = $releaseVersion
+    Revision       = $revision
+    ProductCode    = $msiProductCode
+    InstallType    = $AppInfo.InstallType
+    InstallerFile  = $installerFileName
+    InstallerURI   = $AppInfo.URI
+    SHA256         = $AppInfo.SHA256
+    SilentArgs     = $AppInfo.SilentArgs
+    UninstallArgs  = $AppInfo.UninstallArgs
+    Description    = $AppInfo.Description
+    Source         = $AppInfo.Source
+    VendorFolder   = $pathInfo.VendorFolder
+    AppFolder      = $pathInfo.AppFolder
+    VersionFolder  = $versionFolder
+    PackagePath    = $packageDir
+    GeneratedOn    = (Get-Date -Format 'o')
+    GeneratedBy    = ($env:USERNAME ?? $env:GITHUB_ACTOR ?? 'pipeline')
 }
+
 $manifest | ConvertTo-Json -Depth 5 |
     Set-Content -Path (Join-Path $packageDir 'package-manifest.json') -Encoding UTF8
-Write-Host "  [Manifest] Written package-manifest.json" -ForegroundColor Green
+Write-Host "  [Manifest] package-manifest.json written." -ForegroundColor Green
 #endregion
 
-Write-Host "[New-PSADTPackage] Package ready: $packageDir" -ForegroundColor Green
+Write-Host "[New-PSADTPackage] ✅ Package ready: $packageDir" -ForegroundColor Green
 return $packageDir

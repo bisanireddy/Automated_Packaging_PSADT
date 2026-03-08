@@ -34,13 +34,20 @@ Try {
     ##*===============================================
 
     ## App Metadata (injected by New-PSADTPackage.ps1)
-    [String]$appVendor     = '{{APP_VENDOR}}'
-    [String]$appName       = '{{APP_NAME}}'
-    [String]$appVersion    = '{{APP_VERSION}}'
-    [String]$appArch       = '{{APP_ARCH}}'
-    [String]$appLang       = 'EN'
-    [String]$appRevision   = '01'
-    [String]$appScriptDate = '{{SCRIPT_DATE}}'
+    [String]$appVendor      = '{{APP_VENDOR}}'
+    [String]$appName        = '{{APP_NAME}}'
+    [String]$appVersion     = '{{APP_VERSION}}'
+    [String]$appArch        = '{{APP_ARCH}}'
+    [String]$appLang        = 'EN'
+    [String]$appScriptDate  = '{{SCRIPT_DATE}}'
+
+    ## Unique package identifiers (injected by New-PSADTPackage.ps1)
+    [String]$appId          = '{{APP_ID}}'          # e.g. 'igorpavlov-7-zip'
+    [String]$releaseVersion = '{{RELEASE_VERSION}}'  # e.g. '24.8.0' or '24.8.0-r2'
+    [String]$revision       = '{{REVISION}}'         # 'r1' (first pkg), 'r2' (re-package same version)
+    [String]$vendorFolder   = '{{VENDOR_FOLDER}}'    # e.g. 'igorpavlov'
+    [String]$appFolder      = '{{APP_FOLDER}}'       # e.g. '7-zip'
+    [String]$versionFolder  = '{{VERSION_FOLDER}}'  # e.g. '24.8.0'
 
     ## Install / Uninstall commands (injected)
     [String]$installType    = '{{INSTALL_TYPE}}'        # MSI, EXE, MSIX

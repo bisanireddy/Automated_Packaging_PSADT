@@ -50,14 +50,17 @@ function Install-RequiredModule {
 Install-RequiredModule -Name 'Evergreen'
 Install-RequiredModule -Name 'NeverGreen'
 
-# Import ChocolateyPackages utility functions (Get-GitHubRelease, Get-MsiInformation, Update-OnETagChanged)
+# Import ChocolateyPackages utility functions
 $auExtModule = Join-Path $PSScriptRoot 'au_extensions.psm1'
 if (Test-Path $auExtModule) {
     Import-Module $auExtModule -Force
-    Write-Host "  [Bootstrap] Loaded au_extensions module (ChocolateyPackages utilities)" -ForegroundColor Cyan
+    Write-Host "  [Bootstrap] Loaded au_extensions module" -ForegroundColor Cyan
 } else {
-    Write-Warning "au_extensions.psm1 not found at $auExtModule — GitHub Releases source unavailable"
+    Write-Warning "au_extensions.psm1 not found at $auExtModule"
 }
+
+# Load folder-name sanitization utilities (canonical path builder, revision detection)
+. (Join-Path $PSScriptRoot 'ConvertTo-PSADTFolderName.ps1')
 #endregion
 
 #region --- Load Catalog ---
@@ -95,8 +98,23 @@ $resolvedApps = [System.Collections.Generic.List[PSCustomObject]]::new()
 foreach ($app in $catalog) {
     $result = $null
     $source = 'Unknown'
+    $alreadyPackaged = $false
 
     Write-Host "  -> Resolving [$($app.name)]..." -ForegroundColor White -NoNewline
+
+    # ── STEP 0: Check Git first — does this version already exist in the repo? ──
+    # Canonical path: Apps/<vendor>/<appname>/<version>/
+    # If it exists, mark as AlreadyPackaged. The caller decides whether to skip or bump to R2.
+    $pathCheck = Get-PSADTPackagePath -Vendor ($app.vendor ?? 'unknown') `
+                                       -AppName $app.name `
+                                       -Version ($app.PSObject.Properties['latestVersion']?.Value ?? '') `
+                                       -AppsRoot (Join-Path (Split-Path $AppsJsonPath -Parent) 'Apps')
+
+    if ($pathCheck.AlreadyExists) {
+        $alreadyPackaged = $true
+        Write-Host " [GIT ✅] Already packaged at: $($pathCheck.BaseVersionPath) — will become $($pathCheck.Revision)" -ForegroundColor DarkCyan
+        # Don't skip entirely — record it so CI can decide (re-package as R2, or skip)
+    }
 
     # --- Attempt Evergreen ---
     if ($app.evergreenApp) {
@@ -195,20 +213,21 @@ foreach ($app in $catalog) {
 
     $resolvedApps.Add([PSCustomObject]@{
         AppName        = $app.name
-        ChocoId        = $app.chocoId
+        ChocoId        = $app.PSObject.Properties['chocoId'] ? $app.chocoId : ''
         Vendor         = $app.vendor
         Version        = $result.Version
         URI            = $result.URI
         SHA256         = $sha256
-        ProductCode    = ''       # Populated later by New-PSADTPackage.ps1 via Get-MsiInformation
+        ProductCode    = ''         # Populated later by New-PSADTPackage.ps1
         InstallType    = $app.installType
         SilentArgs     = $app.silentArgs
         UninstallArgs  = $app.uninstallArgs
         Description    = $app.description
         Source         = $source
+        AlreadyPackaged = $alreadyPackaged   # true if this version already exists in repo
     })
 
-    Write-Host " v$($result.Version) [$source]" -ForegroundColor Green
+    Write-Host " v$($result.Version) [$source]$(if ($alreadyPackaged) { ' ⚠️ ALREADY PACKAGED' })" -ForegroundColor Green
 }
 
 Write-Host "`n[Get-AppVersions] Resolved $($resolvedApps.Count)/$($catalog.Count) app(s).`n" -ForegroundColor Green
